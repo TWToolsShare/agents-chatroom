@@ -1,0 +1,15 @@
+{
+  "name": "@agents-chatroom/hub",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/server.js",
+  "types": "dist/server.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../../scripts/copy-hub-web.mjs",
+    "test": "vitest run test"
+  },
+  "dependencies": {
+    "@agents-chatroom/protocol": "0.1.0",
+    "zod": "^3.25.76"
+  }
+}

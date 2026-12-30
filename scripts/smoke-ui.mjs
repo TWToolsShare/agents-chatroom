@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHubServer } from '../apps/hub/dist/server.js';
+
+const ADMIN_PASSWORD = process.env.AGENTCHAT_SMOKE_ADMIN_PASSWORD || 'dev-smoke-admin-password';
+const USER_PASSWORD = process.env.AGENTCHAT_SMOKE_USER_PASSWORD || 'dev-smoke-user-password';
+const dataDir = mkdtempSync(join(tmpdir(), 'agents-chatroom-ui-'));
+let hub;
+try {
+  hub = await createHubServer({ dataDir, port: 0, adminPassword: ADMIN_PASSWORD });
+  const checks = [];
+  const get = async (path, token) => fetch(hub.url + path, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+  const indexRes = await get('/');
+  const index = await indexRes.text();
+  checks.push(['GET / 200', indexRes.status === 200]);
+  checks.push(['index 含标题', index.includes('agents-chatroom') && index.includes('app.js')]);
+  const jsRes = await get('/app.js');
+  const js = await jsRes.text();
+  checks.push(['GET /app.js 200', jsRes.status === 200]);
+  checks.push(['app.js 含主题群聊/白板/公告栏/审批', ['主题群聊', '白板', '公告栏', '审批'].every((s) => js.includes(s))]);
+  const cssRes = await get('/style.css');
+  checks.push(['GET /style.css 200', cssRes.status === 200]);
+  const unauth = await get('/api/rooms');
+  checks.push(['未登录 /api/rooms → 401', unauth.status === 401]);
+  const loginRes = await fetch(hub.url + '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }) });
+  const login = await loginRes.json();
+  checks.push(['管理员登录', loginRes.status === 200 && Boolean(login.token)]);
+  const token = login.token;
+  const created = await fetch(hub.url + '/api/admin/users', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ username: 'smokeuser', password: USER_PASSWORD, display_name: 'Smoke User' }) });
+  checks.push(['管理员创建用户', created.status === 201]);
+  const login2Res = await fetch(hub.url + '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'smokeuser', password: USER_PASSWORD }) });
+  const login2 = await login2Res.json();
+  const rooms = await get('/api/rooms', login2.token);
+  checks.push(['成员读取 /api/rooms', rooms.status === 200]);
+  try {
+    const sseController = new AbortController();
+    const sseRes = await fetch(hub.url + '/api/events?token=' + encodeURIComponent(login2.token), { headers: { accept: 'text/event-stream' }, signal: sseController.signal });
+    const reader = sseRes.body.getReader();
+    const first = await reader.read();
+    const firstText = first.value ? new TextDecoder().decode(first.value) : '';
+    checks.push(['SSE /api/events ready', sseRes.status === 200 && firstText.includes('event: ready')]);
+    sseController.abort();
+  } catch (error) {
+    checks.push(['SSE /api/events ready', false]);
+  }
+  const agent = await fetch(hub.url + '/api/agents', { method: 'POST', headers: { authorization: `Bearer ${login2.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ display_name: 'Smoke Agent', tool: 'codex' }) });
+  const agentJson = await agent.json();
+  checks.push(['创建 Agent 返回一次性注册码', agent.status === 201 && Boolean(agentJson.enroll_code)]);
+  const failed = checks.filter(([, ok]) => !ok);
+  for (const [name, ok] of checks) process.stdout.write(`${ok ? 'PASS' : 'FAIL'} ${name}\n`);
+  if (failed.length) {
+    process.stderr.write(`UI smoke failed: ${failed.map(([n]) => n).join(', ')}\n`);
+    process.exitCode = 1;
+  } else {
+    process.stdout.write(`UI SMOKE OK (${checks.length} checks)\n`);
+  }
+} finally {
+  if (hub) await hub.close();
+  rmSync(dataDir, { recursive: true, force: true });
+}

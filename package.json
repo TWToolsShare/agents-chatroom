@@ -1,0 +1,38 @@
+{
+  "name": "agents-chatroom",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-network coordination layer for heterogeneous AI agents: topic group chats, read-only bulletin, structured whiteboard, approvals and audit.",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TWToolsShare/agents-chatroom.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @agents-chatroom/protocol && npm run build -w @agents-chatroom/hub && npm run build -w @agents-chatroom/gateway",
+    "test": "npm run build && vitest run",
+    "dev:hub": "node apps/hub/dist/server.js",
+    "demo:core": "node scripts/demo-core.mjs",
+    "verify:acceptance": "node scripts/verify-acceptance.mjs",
+    "smoke:ui": "node scripts/smoke-ui.mjs",
+    "backup": "node scripts/backup.mjs",
+    "restore": "node scripts/restore.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "^3.25.76"
+  }
+}

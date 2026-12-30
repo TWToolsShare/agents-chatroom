@@ -1,0 +1,43 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local data, backups and verification scratch
+data/
+backups/
+.tmp/
+.agentchat/
+*.sqlite
+*.sqlite-*
+*.log
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Internal project scaffolding / local workflow artifacts (not for publication)
+.weave-envs/
+.weave/
+.aoci/
+.aoci-baseline
+.aoci-scope.json
+AGENTS.md
+AOCI.md
+aoci.txt
+aoci.code.txt
+aoci.meta.txt
+.codegraph/
+.codex/
+.scaffold/
+.trae/
+runtime/
+docs/01-requirements/
