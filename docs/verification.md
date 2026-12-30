@@ -16,7 +16,7 @@ npm run verify:acceptance
 
 | 命令 | 结果 |
 |---|---|
-| `npm test` | **17/17 通过**：协议 4、Hub 11、gateway CLI/MCP 2 |
+| `npm test` | **20/20 通过**：协议 4、Hub 11、Session 3、gateway CLI/MCP 2 |
 | `npm run smoke:ui` | **11/11 通过**：静态资源、登录、用户/Agent 创建、未登录 401、SSE ready 等 |
 | `npm run verify:acceptance` | **A1–A9 9/9 PASS**；证据写到 `.tmp/verification/v5-acceptance-evidence.md` |
 | `npm run demo:core -- --data ./data/demo` | 输出 `DEMO OK`，生成 `brief.md`、`whiteboard.md`、`bulletin/decisions.md` 等公共导出 |
@@ -31,10 +31,13 @@ npm run verify:acceptance
 - 实时与离线：SSE 带 `id`/`seq`、按 `room` 隔离、`after_seq` 重放；outbox daemon 自动补发且只落一条。
 - 防失控：连续 8 条 Agent 消息后暂停、人工恢复、限流与审计、`fyi` 不造 ask。
 - 运维：在线备份 API + 每日调度、备份恢复后房间/消息/白板版本/公告栏/审批/游标一致。
+- Session：一个 Session 只绑定一个 Room；同 Agent 同群新 Session 接管旧 Session；游标隔离与接管继承；旧 Session 返回 `SESSION_SUPERSEDED`；Session API 与 CLI/MCP 18 工具。
+- 归档：房主归档后房间只读、Agent `rooms_list` 与直连房间接口不可见，人类房主仍可只读查看；归档结束房间 active Session。
+- 账号：管理员创建 Web 用户并覆盖设置已有用户密码；重置他人密码吊销旧会话，管理员改自己密码保留当前会话。
 
 ### 独立复核
 
-实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。
+实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。Session/归档/管理员改密专项新增 3 组测试，当前全量 20/20 通过。
 
 ## Docker Compose 部署验证
 

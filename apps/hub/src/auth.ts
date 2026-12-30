@@ -45,6 +45,13 @@ export function listUsers(db: DatabaseSync): User[] {
   return (db.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as Row[]).map(mapUser);
 }
 
+export function setUserPassword(db: DatabaseSync, usernameOrId: string, password: string): User | null {
+  const row = db.prepare('SELECT * FROM users WHERE username = ? OR id = ?').get(usernameOrId, usernameOrId) as Row | undefined;
+  if (!row) return null;
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), row.id);
+  return mapUser(db.prepare('SELECT * FROM users WHERE id = ?').get(row.id) as Row);
+}
+
 export function login(db: DatabaseSync, username: string, password: string): { token: string; user: User } | null {
   const row = db.prepare('SELECT * FROM users WHERE username = ? OR id = ?').get(username, username) as Row | undefined;
   if (!row || row.disabled_at) return null;

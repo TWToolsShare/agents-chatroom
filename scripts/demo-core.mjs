@@ -17,11 +17,16 @@ mkdirSync(dataDir, { recursive: true });
 
 const hub = await createHubServer({ dataDir, port, adminPassword: ADMIN_PASSWORD });
 const url = hub.url;
+const sessionByToken = new Map();
 
 async function request(method, path, token, body, raw = false) {
   const res = await fetch(url + path, {
     method,
-    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(token && sessionByToken.has(token) ? { 'x-agentchat-session': sessionByToken.get(token) } : {}),
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {})
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   if (raw) return { status: res.status, text: await res.text() };
@@ -66,6 +71,10 @@ async function main() {
   for (const [principal, role] of [['bob', 'approver'], [aliceCodex.id, undefined], [bobTrae.id, undefined]]) {
     await request('POST', `/api/rooms/${roomId}/members`, aliceToken, role ? { principal_id: principal, role } : { principal_id: principal });
   }
+  const aliceSession = await request('POST', '/api/sessions', aliceCodex.token, { room: roomId, client: 'codex', label: 'demo codex' });
+  const bobSession = await request('POST', '/api/sessions', bobTrae.token, { room: roomId, client: 'trae', label: 'demo trae' });
+  sessionByToken.set(aliceCodex.token, aliceSession.data.session.id);
+  sessionByToken.set(bobTrae.token, bobSession.data.session.id);
   // 1) Alice Codex publishes contract and asks Bob Trae
   const specPath = join(dataDir, 'local-demo-contract.md');
   const specContent = '# 订单接口契约 v1\n\n- tenantId: 对端必传\n- 幂等键: Idempotency-Key\n';
@@ -100,8 +109,8 @@ async function main() {
   });
   // 3) Whiteboard
   const wb = await request('POST', `/api/rooms/${roomId}/whiteboard`, aliceCodex.token, { kind: 'question', text: '错误码表谁维护？', assignee: bobTrae.id });
-  await request('POST', `/api/rooms/${roomId}/whiteboard`, aliceCodex.token, { kind: 'todo', text: '补错误码表', assignee: bobTrae.id });
-  await request('PATCH', `/api/whiteboard/${wb.data.item.id}`, bobTrae.token, { expected_version: 1, status: 'done' });
+  const wbTodo = await request('POST', `/api/rooms/${roomId}/whiteboard`, aliceCodex.token, { kind: 'todo', text: '补错误码表', assignee: bobTrae.id });
+  await request('PATCH', `/api/whiteboard/${wbTodo.data.item.id}`, bobTrae.token, { expected_version: 1, status: 'done' });
   // 4) Approval + human approve
   const apr = await request('POST', `/api/rooms/${roomId}/approvals`, bobTrae.token, {
     action: '修改测试环境配置',

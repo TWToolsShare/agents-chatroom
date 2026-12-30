@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
-import { errorBody, LIMITS, PROTOCOL_VERSION } from '@agents-chatroom/protocol';
+import { CreateUserInputSchema, errorBody, LIMITS, PROTOCOL_VERSION, SetUserPasswordInputSchema } from '@agents-chatroom/protocol';
 import {
   authenticate,
   createAgent,
@@ -18,6 +18,7 @@ import {
   logout,
   revokeAgent,
   rotateAgentToken,
+  setUserPassword,
   type AuthContext
 } from './auth.js';
 import { recordAudit, listAudit, exportRoomTranscript } from './audit.js';
@@ -25,10 +26,11 @@ import { backupHub } from './backup.js';
 import { getArtifactFileContent, getArtifactBundle, getArtifact, listArtifacts, publishArtifact, writeDecisionsPublic } from './bulletin.js';
 import { openHubDb, type HubDb } from './db.js';
 import { HubError, isHubError } from './errors.js';
-import { getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isModeratorOrOwner, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
+import { archiveRoom, assertRoomOpen, getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isModeratorOrOwner, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
+import { bindAgentSession, endAgentSession, getAgentSession, listActiveSessionsForRoom, listAgentSessions, openAgentSession, requireAgentSession, requireRoomSessionForAgent } from './sessions.js';
 import { addWhiteboardItem, getWhiteboardItem, listWhiteboard, listWhiteboardRevisions, updateWhiteboardItem } from './whiteboard.js';
 import { checkApproval, createApproval, decideApproval, listApprovals } from './approvals.js';
-import { nowIso, normalizeFilename, nowIso as isoNow, parseJson, Row } from './util.js';
+import { nowIso, normalizeFilename, nowIso as isoNow, parseJson, Row, sha256Hex } from './util.js';
 
 export interface HubServerOptions {
   dataDir: string;
@@ -50,6 +52,9 @@ export interface HubInstance {
 interface SseClient {
   res: ServerResponse;
   principalId: string;
+  principalType: 'human' | 'agent';
+  tokenHash: string;
+  sessionId: string | null;
   roomId: string | null;
 }
 
@@ -90,6 +95,14 @@ function bearerToken(req: IncomingMessage, url: URL): string | null {
   if (header && header.toLowerCase().startsWith('bearer ')) return header.slice(7).trim();
   const token = url.searchParams.get('token');
   return token && token.trim() ? token.trim() : null;
+}
+
+function requestSessionId(req: IncomingMessage, url: URL): string | null {
+  const header = req.headers['x-agentchat-session'];
+  if (typeof header === 'string' && header.trim()) return header.trim();
+  if (Array.isArray(header) && header[0]?.trim()) return header[0].trim();
+  const query = url.searchParams.get('session_id');
+  return query && query.trim() ? query.trim() : null;
 }
 
 async function readJson(req: IncomingMessage, maxBytes = 100 * 1024 * 1024): Promise<any> {
@@ -148,14 +161,33 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
   const humanOrThrow = (auth: AuthContext): void => {
     if (auth.principal.type !== 'human') throw new HubError('FORBIDDEN', 'human account required');
   };
-  const roomMember = (auth: AuthContext, roomId: string): { room: ReturnType<typeof getRoomOrThrow>; membership: Row } => {
+  const roomMember = (auth: AuthContext, roomId: string, sessionId?: string | null) => {
     const room = getRoomOrThrow(db, roomId);
     const membership = assertMember(db, roomId, auth.principal.id);
-    return { room, membership };
+    if (auth.principal.type === 'agent') {
+      const session = requireRoomSessionForAgent(db, roomId, auth.principal.id, sessionId ?? null);
+      return { room, membership, session };
+    }
+    return { room, membership, session: null };
   };
   const ownerOrAdmin = (auth: AuthContext, roomId: string): void => {
     const room = getRoomOrThrow(db, roomId);
     if (room.owner_id !== auth.principal.id && !auth.isAdmin) throw new HubError('FORBIDDEN', 'room owner or admin required');
+  };
+  const sseClientValid = (client: SseClient, roomId: string): boolean => {
+    if (client.principalType === 'human') {
+      const row = db
+        .prepare('SELECT s.expires_at, u.disabled_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?')
+        .get(client.tokenHash) as Row | undefined;
+      return Boolean(row && !row.disabled_at && String(row.expires_at) >= nowIso());
+    }
+    const agent = db.prepare('SELECT * FROM agents WHERE token_hash = ? AND revoked_at IS NULL').get(client.tokenHash) as Row | undefined;
+    if (!agent || String(agent.id) !== client.principalId) return false;
+    const owner = db.prepare('SELECT disabled_at FROM users WHERE id = ?').get(agent.owner_id) as Row | undefined;
+    if (!owner || owner.disabled_at) return false;
+    if (!client.sessionId) return false;
+    const session = db.prepare('SELECT * FROM agent_sessions WHERE id = ?').get(client.sessionId) as Row | undefined;
+    return Boolean(session && String(session.agent_id) === client.principalId && String(session.status) === 'active' && String(session.room_id) === roomId);
   };
   const broadcast = (roomId: string, type: string, data: unknown): void => {
     const latest = db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM events WHERE room_id = ?').get(roomId) as Row;
@@ -167,6 +199,15 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
     for (const client of sseClients) {
       if (client.roomId && client.roomId !== roomId) continue;
       if (!getMembership(db, roomId, client.principalId)) continue;
+      if (!sseClientValid(client, roomId)) {
+        try {
+          client.res.end();
+        } catch {
+          // ignore
+        }
+        sseClients.delete(client);
+        continue;
+      }
       if (approvalEvent) {
         const allowed = Boolean(
           roomRow &&
@@ -190,6 +231,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
     const pathname = url.pathname;
     const method = (req.method ?? 'GET').toUpperCase();
     const seg = pathname.split('/').filter(Boolean);
+    const sid = requestSessionId(req, url);
     try {
       if (method === 'GET' && pathname === '/health') {
         sendJson(res, 200, { ok: true, protocol: PROTOCOL_VERSION, time: isoNow() });
@@ -224,13 +266,24 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
       }
       if (method === 'GET' && pathname === '/api/doctor') {
         const auth = authOrThrow(req, url);
-        sendJson(res, 200, { ok: true, principal: auth.principal, rooms: listRoomsFor(db, auth.principal.id).map((r) => ({ id: r.id, title: r.title, status: r.status })), server_time: isoNow(), protocol: PROTOCOL_VERSION });
+        sendJson(res, 200, { ok: true, principal: auth.principal, rooms: listRoomsFor(db, auth.principal.id, auth.principal.type === 'agent' ? sid : null).map((r) => ({ id: r.id, title: r.title, status: r.status })), server_time: isoNow(), protocol: PROTOCOL_VERSION });
         return;
       }
       if (method === 'GET' && pathname === '/api/events') {
         const auth = authOrThrow(req, url);
         const roomFilter = url.searchParams.get('room');
         if (roomFilter && !getMembership(db, roomFilter, auth.principal.id)) throw new HubError('FORBIDDEN', 'not a member of this room');
+        if (roomFilter && auth.principal.type === 'agent' && getRoomOrThrow(db, roomFilter).status === 'archived') {
+          throw new HubError('ROOM_ARCHIVED', 'room is archived');
+        }
+        let sseSessionId: string | null = null;
+        if (auth.principal.type === 'agent') {
+          if (!roomFilter) throw new HubError('SESSION_REQUIRED', 'agent SSE requires a room and a bound session');
+          sseSessionId = requireRoomSessionForAgent(db, roomFilter, auth.principal.id, sid).id;
+        }
+        const token = bearerToken(req, url);
+        if (!token) throw new HubError('UNAUTHORIZED', 'missing token');
+        const tokenHash = sha256Hex(token);
         const hasAfterSeq = url.searchParams.has('after_seq');
         if (hasAfterSeq && !roomFilter) throw new HubError('VALIDATION_ERROR', 'after_seq replay requires room');
         const hasReplay = hasAfterSeq || Boolean(roomFilter && req.headers['last-event-id'] !== undefined);
@@ -261,7 +314,14 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
             }
           }
         }
-        const client: SseClient = { res, principalId: auth.principal.id, roomId: roomFilter ?? null };
+        const client: SseClient = {
+          res,
+          principalId: auth.principal.id,
+          principalType: auth.principal.type,
+          tokenHash,
+          sessionId: sseSessionId,
+          roomId: roomFilter ?? null
+        };
         sseClients.add(client);
         const timer = setInterval(() => {
           try {
@@ -301,10 +361,45 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         }
         if (method === 'POST' && seg[2] === 'users' && seg.length === 3) {
           const body = await readJson(req);
-          const result = createUser(db, { username: String(body.username ?? ''), password: String(body.password ?? ''), display_name: body.display_name ? String(body.display_name) : undefined, role: body.role === 'admin' ? 'admin' : 'member' });
+          const parsed = CreateUserInputSchema.safeParse(body);
+          if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid user input', parsed.error.flatten());
+          const result = createUser(db, { username: parsed.data.username, password: parsed.data.password, display_name: parsed.data.display_name, role: parsed.data.role });
           if ('error' in result) throw new HubError('VALIDATION_ERROR', result.error);
           recordAudit(db, { actor_id: auth.principal.id, action: 'user_created', target: result.user.username, detail: { role: result.user.role } });
           sendJson(res, 201, { user: result.user });
+          return;
+        }
+        if (method === 'POST' && seg[2] === 'users' && seg[4] === 'password' && seg.length === 5) {
+          const username = decodeURIComponent(seg[3]!);
+          const body = await readJson(req);
+          const parsed = SetUserPasswordInputSchema.safeParse(body);
+          if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid password input', parsed.error.flatten());
+          const target = db.prepare('SELECT * FROM users WHERE username = ? OR id = ?').get(username, username) as Row | undefined;
+          if (!target) throw new HubError('NOT_FOUND', 'user not found');
+          let updated;
+          let revoked = 0;
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            updated = setUserPassword(db, username, parsed.data.password);
+            if (!updated) throw new HubError('NOT_FOUND', 'user not found');
+            if (String(target.id) === auth.user!.id) {
+              const currentToken = bearerToken(req, url);
+              const currentHash = currentToken ? sha256Hex(currentToken) : '';
+              revoked = Number(db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(target.id, currentHash).changes);
+            } else {
+              revoked = Number(db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id).changes);
+            }
+            db.exec('COMMIT');
+          } catch (error) {
+            try {
+              db.exec('ROLLBACK');
+            } catch {
+              // ignore
+            }
+            throw error;
+          }
+          recordAudit(db, { actor_id: auth.principal.id, action: 'user_password_set', target: updated.username, detail: { sessions_revoked: revoked } });
+          sendJson(res, 200, { user: updated, sessions_revoked: revoked });
           return;
         }
         if (method === 'POST' && seg[2] === 'users' && seg[4] === 'disable' && seg.length === 5) {
@@ -366,10 +461,43 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         }
         throw new HubError('NOT_FOUND', 'agent endpoint not found');
       }
+      if (seg[0] === 'api' && seg[1] === 'sessions') {
+        const auth = authOrThrow(req, url);
+        if (auth.principal.type !== 'agent' || !auth.agent) throw new HubError('FORBIDDEN', 'agent token required');
+        if (method === 'GET' && seg.length === 2) {
+          sendJson(res, 200, { sessions: listAgentSessions(db, auth.agent.id) });
+          return;
+        }
+        if (method === 'POST' && seg.length === 2) {
+          const body = await readJson(req);
+          const session = openAgentSession(db, auth.agent.id, body);
+          sendJson(res, 201, { session });
+          return;
+        }
+        if (method === 'GET' && seg.length === 3) {
+          const sessionId = decodeURIComponent(seg[2]!);
+          const session = getAgentSession(db, sessionId);
+          if (!session || session.agent_id !== auth.agent.id) throw new HubError('SESSION_NOT_FOUND', 'session not found');
+          sendJson(res, 200, { session });
+          return;
+        }
+        if (method === 'POST' && seg[3] === 'bind' && seg.length === 4) {
+          const body = await readJson(req);
+          const session = bindAgentSession(db, auth.agent.id, decodeURIComponent(seg[2]!), body);
+          sendJson(res, 200, { session });
+          return;
+        }
+        if (method === 'POST' && seg[3] === 'end' && seg.length === 4) {
+          const session = endAgentSession(db, auth.agent.id, decodeURIComponent(seg[2]!));
+          sendJson(res, 200, { session });
+          return;
+        }
+        throw new HubError('NOT_FOUND', 'session endpoint not found');
+      }
       if (seg[0] === 'api' && seg[1] === 'rooms') {
         const auth = authOrThrow(req, url);
         if (method === 'GET' && seg.length === 2) {
-          sendJson(res, 200, { rooms: listRoomsFor(db, auth.principal.id) });
+          sendJson(res, 200, { rooms: listRoomsFor(db, auth.principal.id, auth.principal.type === 'agent' ? sid : null) });
           return;
         }
         if (method === 'POST' && seg.length === 2) {
@@ -382,15 +510,16 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         }
         const roomId = decodeURIComponent(seg[2] ?? '');
         if (method === 'GET' && seg.length === 3) {
-          const { room, membership } = roomMember(auth, roomId);
-          sendJson(res, 200, { room, members: listMembers(db, roomId), role: membership.role });
+          const { room, membership } = roomMember(auth, roomId, sid);
+          sendJson(res, 200, { room, members: listMembers(db, roomId), role: membership.role, active_sessions: listActiveSessionsForRoom(db, roomId) });
           return;
         }
         if (seg[3] === 'members') {
+          roomMember(auth, roomId, sid);
           if (method === 'POST' && seg.length === 4) {
             const body = await readJson(req);
-            const member = addMember(db, roomId, auth.principal.id, body);
-            createEvent(db, roomId, 'member_added', auth.principal.id, { principal_id: member.principal_id, role: member.role });
+            const member = addMember(db, roomId, auth.principal.id, body, sid);
+            createEvent(db, roomId, 'member_added', auth.principal.id, { principal_id: member.principal_id, role: member.role }, undefined, sid);
             broadcast(roomId, 'member_added', { principal_id: member.principal_id });
             sendJson(res, 201, { member });
             return;
@@ -398,15 +527,15 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           const principalId = decodeURIComponent(seg[4] ?? '');
           if (method === 'PATCH' && seg.length === 5) {
             const body = await readJson(req);
-            const member = updateMemberRole(db, roomId, auth.principal.id, principalId, body);
-            createEvent(db, roomId, 'member_role_changed', auth.principal.id, { principal_id: principalId, role: member.role });
+            const member = updateMemberRole(db, roomId, auth.principal.id, principalId, body, sid);
+            createEvent(db, roomId, 'member_role_changed', auth.principal.id, { principal_id: principalId, role: member.role }, undefined, sid);
             broadcast(roomId, 'member_role_changed', { principal_id: principalId });
             sendJson(res, 200, { member });
             return;
           }
           if (method === 'DELETE' && seg.length === 5) {
-            removeMember(db, roomId, auth.principal.id, principalId);
-            createEvent(db, roomId, 'member_removed', auth.principal.id, { principal_id: principalId });
+            removeMember(db, roomId, auth.principal.id, principalId, sid);
+            createEvent(db, roomId, 'member_removed', auth.principal.id, { principal_id: principalId }, undefined, sid);
             broadcast(roomId, 'member_removed', { principal_id: principalId });
             sendJson(res, 200, { ok: true });
             return;
@@ -427,36 +556,45 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           sendJson(res, 200, { room });
           return;
         }
+        if (seg[3] === 'archive' && method === 'POST' && seg.length === 4) {
+          roomMember(auth, roomId, sid);
+          const room = archiveRoom(db, roomId, auth.principal.id);
+          writeBriefPublic(hub, roomId);
+          createEvent(db, roomId, 'room_archived', auth.principal.id, { room_id: roomId }, undefined, sid);
+          broadcast(roomId, 'room_archived', { room_id: roomId });
+          sendJson(res, 200, { room });
+          return;
+        }
         if (seg[3] === 'brief' && method === 'GET' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           sendJson(res, 200, getRoomBrief(hub, roomId, auth.principal.id));
           return;
         }
         if (seg[3] === 'inbox' && seg.length === 4 && method === 'GET') {
-          roomMember(auth, roomId);
-          sendJson(res, 200, inboxCheck(db, roomId, auth.principal.id));
+          roomMember(auth, roomId, sid);
+          sendJson(res, 200, inboxCheck(db, roomId, auth.principal.id, sid));
           return;
         }
         if (seg[3] === 'inbox' && seg[4] === 'ack' && seg.length === 5 && method === 'POST') {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           const body = await readJson(req);
           const upTo = asInt(body.up_to);
           if (upTo === null) throw new HubError('VALIDATION_ERROR', 'up_to must be an integer');
-          sendJson(res, 200, inboxAck(db, roomId, auth.principal.id, upTo));
+          sendJson(res, 200, inboxAck(db, roomId, auth.principal.id, upTo, sid));
           return;
         }
         if (seg[3] === 'messages' && seg.length === 4) {
           if (method === 'GET') {
-            roomMember(auth, roomId);
+            roomMember(auth, roomId, sid);
             const limit = Number(url.searchParams.get('limit')) || 100;
             const after = Number(url.searchParams.get('after')) || 0;
             sendJson(res, 200, { items: getThreadMessages(db, roomId, { thread: url.searchParams.get('thread'), after, limit }) });
             return;
           }
           if (method === 'POST') {
-            roomMember(auth, roomId);
+            roomMember(auth, roomId, sid);
             const body = await readJson(req);
-            const result = sendMessage(hub, { roomId, senderId: auth.principal.id, raw: body });
+            const result = sendMessage(hub, { roomId, senderId: auth.principal.id, raw: body, sessionId: sid });
             if (!result.idempotent) {
               broadcast(roomId, 'message', { message: result.message });
               for (const askId of result.closed_asks) broadcast(roomId, 'ask_closed', { ask_id: askId });
@@ -466,15 +604,15 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
         }
         if (seg[3] === 'threads' && seg[5] === 'resume' && seg.length === 6 && method === 'POST') {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           const threadId = decodeURIComponent(seg[4]!);
-          const result = resumeThread(hub, roomId, threadId, auth.principal.id);
+          const result = resumeThread(hub, roomId, threadId, auth.principal.id, sid);
           broadcast(roomId, 'thread_resumed', result);
           sendJson(res, 200, result);
           return;
         }
         if (seg[3] === 'whiteboard' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           if (method === 'GET') {
             const items = listWhiteboard(db, roomId, {
               kind: url.searchParams.get('kind') ?? undefined,
@@ -486,27 +624,27 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
           if (method === 'POST') {
             const room = getRoomOrThrow(db, roomId);
-            if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed');
+            assertRoomOpen(room);
             const body = await readJson(req);
-            const item = addWhiteboardItem(hub, { roomId, authorId: auth.principal.id, raw: body });
-            createEvent(db, roomId, 'whiteboard_added', auth.principal.id, { item_id: item.id, kind: item.kind, status: item.status });
+            const item = addWhiteboardItem(hub, { roomId, authorId: auth.principal.id, raw: body, sessionId: sid });
+            createEvent(db, roomId, 'whiteboard_added', auth.principal.id, { item_id: item.id, kind: item.kind, status: item.status }, undefined, sid);
             broadcast(roomId, 'whiteboard_added', { item });
             sendJson(res, 201, { item });
             return;
           }
         }
         if (seg[3] === 'artifacts' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           if (method === 'GET') {
             sendJson(res, 200, { items: listArtifacts(db, roomId) });
             return;
           }
           if (method === 'POST') {
             const room = getRoomOrThrow(db, roomId);
-            if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed');
+            assertRoomOpen(room);
             const body = await readJson(req);
-            const artifact = publishArtifact(hub, { roomId, publisherId: auth.principal.id, raw: body });
-            createEvent(db, roomId, 'artifact_published', auth.principal.id, { artifact_id: artifact.id, kind: artifact.kind, summary: artifact.summary }, artifact.created_at);
+            const artifact = publishArtifact(hub, { roomId, publisherId: auth.principal.id, raw: body, sessionId: sid });
+            createEvent(db, roomId, 'artifact_published', auth.principal.id, { artifact_id: artifact.id, kind: artifact.kind, summary: artifact.summary }, artifact.created_at, sid);
             writeBriefPublic(hub, roomId);
             broadcast(roomId, 'artifact_published', { artifact });
             sendJson(res, 201, { artifact });
@@ -514,7 +652,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
         }
         if (seg[3] === 'approvals' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           if (method === 'GET') {
             const all = listApprovals(db, roomId, url.searchParams.get('status') ?? undefined);
             const room = getRoomOrThrow(db, roomId);
@@ -525,21 +663,21 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
           if (method === 'POST') {
             const body = await readJson(req);
-            const approval = createApproval(hub, { roomId, requesterId: auth.principal.id, raw: body });
-            createEvent(db, roomId, 'approval_requested', auth.principal.id, { approval_id: approval.id, action: approval.action, digest: approval.digest });
+            const approval = createApproval(hub, { roomId, requesterId: auth.principal.id, raw: body, sessionId: sid });
+            createEvent(db, roomId, 'approval_requested', auth.principal.id, { approval_id: approval.id, action: approval.action, digest: approval.digest }, undefined, sid);
             broadcast(roomId, 'approval_requested', { approval });
             sendJson(res, 201, { approval });
             return;
           }
         }
         if (seg[3] === 'audit' && method === 'GET' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           ownerOrAdmin(auth, roomId);
           sendJson(res, 200, { items: listAudit(db, { room_id: roomId, actor_id: url.searchParams.get('actor') ?? undefined, action: url.searchParams.get('action') ?? undefined, from: url.searchParams.get('from') ?? undefined, to: url.searchParams.get('to') ?? undefined, limit: Number(url.searchParams.get('limit')) || undefined }) });
           return;
         }
         if (seg[3] === 'export' && method === 'GET' && seg.length === 4) {
-          roomMember(auth, roomId);
+          roomMember(auth, roomId, sid);
           ownerOrAdmin(auth, roomId);
           const format = url.searchParams.get('format') === 'jsonl' ? 'jsonl' : 'md';
           const output = exportRoomTranscript(db, roomId, format);
@@ -559,17 +697,17 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         const itemId = decodeURIComponent(seg[2]!);
         const item = getWhiteboardItem(db, itemId);
         if (!item) throw new HubError('NOT_FOUND', 'whiteboard item not found');
-        roomMember(auth, item.room_id);
+        roomMember(auth, item.room_id, sid);
         if (method === 'GET') {
           sendJson(res, 200, { item, revisions: listWhiteboardRevisions(db, item.id) });
           return;
         }
         if (method === 'PATCH') {
           const room = getRoomOrThrow(db, item.room_id);
-          if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed');
+          assertRoomOpen(room);
           const body = await readJson(req);
-          const updated = updateWhiteboardItem(hub, { itemId, actorId: auth.principal.id, raw: body, canGovern: isModeratorOrOwner(db, item.room_id, auth.principal.id) });
-          createEvent(db, item.room_id, 'whiteboard_updated', auth.principal.id, { item_id: updated.id, version: updated.version, status: updated.status });
+          const updated = updateWhiteboardItem(hub, { itemId, actorId: auth.principal.id, raw: body, canGovern: isModeratorOrOwner(db, item.room_id, auth.principal.id), sessionId: sid });
+          createEvent(db, item.room_id, 'whiteboard_updated', auth.principal.id, { item_id: updated.id, version: updated.version, status: updated.status }, undefined, sid);
           broadcast(item.room_id, 'whiteboard_updated', { item: updated });
           sendJson(res, 200, { item: updated });
           return;
@@ -580,7 +718,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         const artifactId = decodeURIComponent(seg[2]!);
         const artifact = getArtifact(db, artifactId);
         if (!artifact) throw new HubError('NOT_FOUND', 'artifact not found');
-        roomMember(auth, artifact.room_id);
+        roomMember(auth, artifact.room_id, sid);
         if (method === 'GET' && seg.length === 3) {
           sendJson(res, 200, { artifact, files: artifact.manifest.files });
           return;
@@ -607,14 +745,15 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         const approvalId = decodeURIComponent(seg[2]!);
         if (method === 'GET' && seg.length === 3) {
           const approval = checkApproval(db, approvalId, auth.principal.id);
+          if (auth.principal.type === 'agent') requireRoomSessionForAgent(db, approval.room_id, auth.principal.id, sid);
           sendJson(res, 200, { approval });
           return;
         }
         if (method === 'POST' && seg[3] === 'decide' && seg.length === 4) {
           humanOrThrow(auth);
           const body = await readJson(req);
-          const approval = decideApproval(hub, { approvalId, actorId: auth.principal.id, raw: body });
-          createEvent(db, approval.room_id, 'approval_decided', auth.principal.id, { approval_id: approval.id, status: approval.status, reason: approval.reason });
+          const approval = decideApproval(hub, { approvalId, actorId: auth.principal.id, raw: body, sessionId: sid });
+          createEvent(db, approval.room_id, 'approval_decided', auth.principal.id, { approval_id: approval.id, status: approval.status, reason: approval.reason }, undefined, sid);
           broadcast(approval.room_id, 'approval_decided', { approval });
           sendJson(res, 200, { approval });
           return;

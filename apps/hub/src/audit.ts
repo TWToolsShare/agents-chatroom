@@ -8,14 +8,15 @@ export interface AuditInput {
   action: string;
   target?: string | null;
   detail?: unknown;
+  session_id?: string | null;
 }
 
 export function recordAudit(db: DatabaseSync, input: AuditInput): void {
   const id = newId('aud');
   const detail = input.detail === undefined ? null : JSON.stringify(input.detail);
   db.prepare(
-    'INSERT INTO audit_log (id, room_id, actor_id, action, target, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(id, input.room_id ?? null, input.actor_id, input.action, input.target ?? null, detail, nowIso());
+    'INSERT INTO audit_log (id, room_id, actor_id, action, target, detail_json, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, input.room_id ?? null, input.actor_id, input.action, input.target ?? null, detail, nowIso(), input.session_id ?? null);
 }
 
 export interface AuditFilter {

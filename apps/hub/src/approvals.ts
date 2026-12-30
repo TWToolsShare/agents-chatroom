@@ -23,7 +23,8 @@ export function mapApproval(row: Row): Approval {
     reason: row.reason ? String(row.reason) : null,
     expires_at: String(row.expires_at),
     created_at: String(row.created_at),
-    decided_at: row.decided_at ? String(row.decided_at) : null
+    decided_at: row.decided_at ? String(row.decided_at) : null,
+    session_id: row.session_id ? String(row.session_id) : null
   };
 }
 
@@ -38,7 +39,7 @@ function expireIfNeeded(db: DatabaseSync, row: Row): Row {
   return row;
 }
 
-export function createApproval(hub: HubDb, input: { roomId: string; requesterId: string; raw: unknown }): Approval {
+export function createApproval(hub: HubDb, input: { roomId: string; requesterId: string; raw: unknown; sessionId?: string | null }): Approval {
   const parsed = ApprovalRequestInputSchema.safeParse(input.raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid approval request', parsed.error.flatten());
   const value = parsed.data;
@@ -57,7 +58,7 @@ export function createApproval(hub: HubDb, input: { roomId: string; requesterId:
   const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
   hub.db
     .prepare(
-      'INSERT INTO approvals (id, room_id, requester_id, action, target_system, summary, risk, digest, artifact_ids_json, status, approver_id, reason, expires_at, created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)'
+      'INSERT INTO approvals (id, room_id, requester_id, action, target_system, summary, risk, digest, artifact_ids_json, status, approver_id, reason, expires_at, created_at, decided_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?)'
     )
     .run(
       id,
@@ -71,13 +72,15 @@ export function createApproval(hub: HubDb, input: { roomId: string; requesterId:
       JSON.stringify(value.artifact_ids ?? []),
       'pending',
       expiresAt,
-      now
+      now,
+      input.sessionId ?? null
     );
   recordAudit(hub.db, {
     room_id: input.roomId,
     actor_id: input.requesterId,
     action: 'approval_requested',
     target: id,
+    session_id: input.sessionId ?? null,
     detail: { action: value.action, target_system: value.target_system, digest: value.digest, expires_at: expiresAt }
   });
   return getApproval(hub.db, id)!;
@@ -108,7 +111,7 @@ export function checkApproval(db: DatabaseSync, approvalId: string, actorId: str
   return approval;
 }
 
-export function decideApproval(hub: HubDb, input: { approvalId: string; actorId: string; raw: unknown }): Approval {
+export function decideApproval(hub: HubDb, input: { approvalId: string; actorId: string; raw: unknown; sessionId?: string | null }): Approval {
   const parsed = ApprovalDecisionInputSchema.safeParse(input.raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid approval decision', parsed.error.flatten());
   const value = parsed.data;
@@ -132,6 +135,7 @@ export function decideApproval(hub: HubDb, input: { approvalId: string; actorId:
     actor_id: input.actorId,
     action: value.decision === 'approved' ? 'approval_approved' : 'approval_rejected',
     target: approval.id,
+    session_id: input.sessionId ?? null,
     detail: { decision: value.decision, reason, digest: approval.digest, requester: approval.requester_id }
   });
   return getApproval(hub.db, approval.id)!;

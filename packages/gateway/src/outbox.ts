@@ -6,6 +6,7 @@ export interface OutboxEntry {
   id: string;
   kind: 'message';
   room_id: string;
+  session_id?: string;
   payload: Record<string, unknown>;
   created_at: string;
   last_error?: string;
@@ -21,10 +22,10 @@ function ensureOutbox(configPath: string): string {
   return dir;
 }
 
-export function enqueueMessage(configPath: string, roomId: string, payload: Record<string, unknown>): OutboxEntry {
+export function enqueueMessage(configPath: string, roomId: string, payload: Record<string, unknown>, sessionId?: string): OutboxEntry {
   const dir = ensureOutbox(configPath);
   const id = `ob_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const entry: OutboxEntry = { id, kind: 'message', room_id: roomId, payload, created_at: new Date().toISOString() };
+  const entry: OutboxEntry = { id, kind: 'message', room_id: roomId, ...(sessionId ? { session_id: sessionId } : {}), payload, created_at: new Date().toISOString() };
   const file = join(dir, `${id}.json`);
   writeFileSync(file, JSON.stringify(entry, null, 2), { encoding: 'utf8', mode: 0o600 });
   return entry;

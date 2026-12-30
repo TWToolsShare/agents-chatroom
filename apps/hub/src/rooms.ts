@@ -15,6 +15,7 @@ import { getAgent, getUserByUsername, principalDisplayName } from './auth.js';
 import { writeDecisionsPublic } from './bulletin.js';
 import { HubError } from './errors.js';
 import type { HubDb } from './db.js';
+import { endActiveSessionsForAgentRoom, endActiveSessionsForRoom, getSessionCursor, inheritedSessionCursor, requireAgentSession, requireRoomSessionForAgent, setSessionCursor } from './sessions.js';
 import { getWhiteboardSummary } from './whiteboard.js';
 import { clampLimit, newId, nowIso, parseJson, Row, writeTextFile } from './util.js';
 
@@ -50,10 +51,11 @@ export function mapRoom(row: Row): Room {
     scope_out: String(row.scope_out),
     owner_id: String(row.owner_id),
     moderator_id: row.moderator_id ? String(row.moderator_id) : null,
-    status: row.status === 'closed' ? 'closed' : 'open',
+    status: row.status === 'closed' ? 'closed' : row.status === 'archived' ? 'archived' : 'open',
     policy_json: String(row.policy_json ?? '{}'),
     created_at: String(row.created_at),
-    closed_at: row.closed_at ? String(row.closed_at) : null
+    closed_at: row.closed_at ? String(row.closed_at) : null,
+    archived_at: row.archived_at ? String(row.archived_at) : null
   };
 }
 
@@ -71,7 +73,8 @@ export function mapMessage(row: Row): Message {
     closes: parseJson<string[]>(String(row.closes_json ?? '[]'), []),
     artifacts: parseJson<string[]>(String(row.artifacts_json ?? '[]'), []),
     idempotency_key: String(row.idempotency_key),
-    created_at: String(row.created_at)
+    created_at: String(row.created_at),
+    session_id: row.session_id ? String(row.session_id) : null
   };
 }
 
@@ -151,6 +154,7 @@ function demoteOtherModerators(db: DatabaseSync, roomId: string, keepPrincipalId
 }
 
 export function assertRoomOpen(room: Room): void {
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived (read-only)');
   if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed (read-only)');
 }
 
@@ -200,7 +204,7 @@ export function createRoom(db: DatabaseSync, owner: User, raw: unknown): Room {
   return getRoomOrThrow(db, id);
 }
 
-export function addMember(db: DatabaseSync, roomId: string, actorId: string, raw: unknown): RoomMember {
+export function addMember(db: DatabaseSync, roomId: string, actorId: string, raw: unknown, sessionId?: string | null): RoomMember {
   const parsed = AddMemberInputSchema.safeParse(raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid member input', parsed.error.flatten());
   const value = parsed.data;
@@ -233,11 +237,11 @@ export function addMember(db: DatabaseSync, roomId: string, actorId: string, raw
     demoteOtherModerators(db, roomId, value.principal_id);
     db.prepare('UPDATE rooms SET moderator_id = ? WHERE id = ?').run(value.principal_id, roomId);
   }
-  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_added', target: value.principal_id, detail: { role } });
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_added', target: value.principal_id, session_id: sessionId ?? null, detail: { role } });
   return listMembers(db, roomId).find((m) => m.principal_id === value.principal_id)!;
 }
 
-export function updateMemberRole(db: DatabaseSync, roomId: string, actorId: string, principalId: string, raw: unknown): RoomMember {
+export function updateMemberRole(db: DatabaseSync, roomId: string, actorId: string, principalId: string, raw: unknown, sessionId?: string | null): RoomMember {
   const parsed = UpdateMemberInputSchema.safeParse(raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid member role', parsed.error.flatten());
   const room = getRoomOrThrow(db, roomId);
@@ -254,11 +258,11 @@ export function updateMemberRole(db: DatabaseSync, roomId: string, actorId: stri
   } else if (room.moderator_id === principalId) {
     db.prepare('UPDATE rooms SET moderator_id = NULL WHERE id = ?').run(roomId);
   }
-  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_role_changed', target: principalId, detail: { role } });
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_role_changed', target: principalId, session_id: sessionId ?? null, detail: { role } });
   return listMembers(db, roomId).find((m) => m.principal_id === principalId)!;
 }
 
-export function removeMember(db: DatabaseSync, roomId: string, actorId: string, principalId: string): void {
+export function removeMember(db: DatabaseSync, roomId: string, actorId: string, principalId: string, sessionId?: string | null): void {
   const room = getRoomOrThrow(db, roomId);
   assertRoomOpen(room);
   const actorIsOwner = room.owner_id === actorId;
@@ -269,12 +273,14 @@ export function removeMember(db: DatabaseSync, roomId: string, actorId: string, 
   if (!actorIsOwner && membership.role !== 'member') throw new HubError('FORBIDDEN', 'only the room owner may remove approver/moderator members');
   db.prepare('UPDATE room_members SET removed_at = ? WHERE room_id = ? AND principal_id = ?').run(nowIso(), roomId, principalId);
   if (room.moderator_id === principalId) db.prepare('UPDATE rooms SET moderator_id = NULL WHERE id = ?').run(roomId);
-  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_removed', target: principalId });
+  if (principalKind(db, principalId) === 'agent') endActiveSessionsForAgentRoom(db, principalId, roomId);
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'member_removed', target: principalId, session_id: sessionId ?? null });
 }
 
 export function closeRoom(db: DatabaseSync, roomId: string, actorId: string): Room {
   const room = getRoomOrThrow(db, roomId);
   if (room.owner_id !== actorId) throw new HubError('FORBIDDEN', 'only owner may close the room');
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
   if (room.status === 'closed') return room;
   const now = nowIso();
   db.prepare('UPDATE rooms SET status = ?, closed_at = ? WHERE id = ?').run('closed', now, roomId);
@@ -285,25 +291,49 @@ export function closeRoom(db: DatabaseSync, roomId: string, actorId: string): Ro
 export function reopenRoom(db: DatabaseSync, roomId: string, actorId: string): Room {
   const room = getRoomOrThrow(db, roomId);
   if (room.owner_id !== actorId) throw new HubError('FORBIDDEN', 'only owner may reopen the room');
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
   if (room.status === 'open') return room;
   db.prepare('UPDATE rooms SET status = ?, closed_at = NULL WHERE id = ?').run('open', roomId);
   recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_reopened', target: roomId });
   return getRoomOrThrow(db, roomId);
 }
 
-export function createEvent(db: DatabaseSync, roomId: string, type: string, actorId: string, payload: unknown, createdAt?: string): { id: string; seq: number; created_at: string } {
+export function archiveRoom(db: DatabaseSync, roomId: string, actorId: string): Room {
+  const room = getRoomOrThrow(db, roomId);
+  if (room.owner_id !== actorId) throw new HubError('FORBIDDEN', 'only owner may archive the room');
+  if (room.status === 'archived') return room;
+  const now = nowIso();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare("UPDATE rooms SET status = 'archived', archived_at = COALESCE(archived_at, ?), closed_at = COALESCE(closed_at, ?) WHERE id = ?").run(now, now, roomId);
+    endActiveSessionsForRoom(db, roomId);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_archived', target: roomId, detail: { sessions_ended: true } });
+  return getRoomOrThrow(db, roomId);
+}
+
+export function createEvent(db: DatabaseSync, roomId: string, type: string, actorId: string, payload: unknown, createdAt?: string, sessionId?: string | null): { id: string; seq: number; created_at: string } {
   const id = newId('evt');
   const timestamp = createdAt ?? nowIso();
   const row = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE room_id = ?').get(roomId) as Row;
   const seq = Number(row.max_seq) + 1;
-  db.prepare('INSERT INTO events (id, room_id, seq, type, actor_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+  db.prepare('INSERT INTO events (id, room_id, seq, type, actor_id, payload_json, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
     id,
     roomId,
     seq,
     type,
     actorId,
     JSON.stringify(payload ?? {}),
-    timestamp
+    timestamp,
+    sessionId ?? null
   );
   return { id, seq, created_at: timestamp };
 }
@@ -333,18 +363,19 @@ export function getMessage(db: DatabaseSync, messageId: string): Message | null 
 
 export function sendMessage(
   hub: HubDb,
-  input: { roomId: string; senderId: string; raw: unknown }
+  input: { roomId: string; senderId: string; raw: unknown; sessionId?: string | null }
 ): { message: Message; idempotent: boolean; closed_asks: string[] } {
   const { db } = hub;
   const room = getRoomOrThrow(db, input.roomId);
   assertMember(db, input.roomId, input.senderId);
   const senderKind = principalKind(db, input.senderId);
+  const sessionId = senderKind === 'agent' ? requireRoomSessionForAgent(db, input.roomId, input.senderId, input.sessionId).id : null;
   if (senderKind === 'agent') {
     try {
       checkAgentRateLimit(input.senderId);
     } catch (error) {
       if (error instanceof HubError && error.code === 'RATE_LIMITED') {
-        recordAudit(db, { room_id: input.roomId, actor_id: input.senderId, action: 'rate_limited', target: input.senderId, detail: { code: error.code, limit: (error.details as any)?.limit } });
+        recordAudit(db, { room_id: input.roomId, actor_id: input.senderId, action: 'rate_limited', target: input.senderId, session_id: sessionId, detail: { code: error.code, limit: (error.details as any)?.limit } });
       }
       throw error;
     }
@@ -410,9 +441,10 @@ export function sendMessage(
         actor_id: 'system',
         action: 'thread_paused',
         target: threadId,
+        session_id: sessionId,
         detail: { consecutive_agent_messages: consecutiveAgents }
       });
-      createEvent(db, input.roomId, 'thread_paused', 'system', { thread_id: threadId, consecutive_agent_messages: consecutiveAgents });
+      createEvent(db, input.roomId, 'thread_paused', 'system', { thread_id: threadId, consecutive_agent_messages: consecutiveAgents }, undefined, sessionId);
       throw new HubError('THREAD_PAUSED', 'thread paused: consecutive agent message limit reached; owner or moderator must resume', {
         thread_id: threadId,
         consecutive_agent_messages: consecutiveAgents
@@ -448,10 +480,11 @@ export function sendMessage(
       'message_posted',
       input.senderId,
       { message_id: messageId, intent: value.intent, thread_id: threadId, to },
-      now
+      now,
+      sessionId
     );
     db.prepare(
-      'INSERT INTO messages (id, room_id, seq, thread_id, sender_id, intent, body, to_json, in_reply_to, closes_json, artifacts_json, idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO messages (id, room_id, seq, thread_id, sender_id, intent, body, to_json, in_reply_to, closes_json, artifacts_json, idempotency_key, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(
       messageId,
       input.roomId,
@@ -465,7 +498,8 @@ export function sendMessage(
       JSON.stringify(asksToClose),
       JSON.stringify(value.artifacts ?? []),
       idempotencyKey,
-      now
+      now,
+      sessionId
     );
     if (ASK_INTENTS.includes(value.intent)) {
       db.prepare(
@@ -496,10 +530,11 @@ export function sendMessage(
     actor_id: input.senderId,
     action: 'message_sent',
     target: messageId,
+    session_id: sessionId,
     detail: { intent: value.intent, thread_id: threadId, to, closes: asksToClose, artifacts: value.artifacts ?? [] }
   });
   if (value.intent === 'decision') {
-    recordAudit(db, { room_id: input.roomId, actor_id: input.senderId, action: 'decision_recorded', target: messageId });
+    recordAudit(db, { room_id: input.roomId, actor_id: input.senderId, action: 'decision_recorded', target: messageId, session_id: sessionId });
     writeDecisionsPublic(hub, input.roomId);
   }
   writeBriefPublic(hub, input.roomId);
@@ -538,10 +573,19 @@ function computeInbox(db: DatabaseSync, roomId: string, principalId: string, cur
 export function inboxCheck(
   db: DatabaseSync,
   roomId: string,
-  principalId: string
+  principalId: string,
+  sessionId?: string | null
 ): { cursor: number; latest_seq: number; items: Message[]; events: Array<{ seq: number; type: string; actor_id: string; payload: unknown; created_at: string }>; open_asks: Ask[] } {
-  assertMember(db, roomId, principalId);
-  const cursor = getCursor(db, roomId, principalId);
+  let cursor: number;
+  if (principalKind(db, principalId) === 'agent') {
+    const session = requireRoomSessionForAgent(db, roomId, principalId, sessionId);
+    cursor = getSessionCursor(db, roomId, session.id);
+  } else {
+    assertMember(db, roomId, principalId);
+    const room = getRoomOrThrow(db, roomId);
+    if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
+    cursor = getCursor(db, roomId, principalId);
+  }
   const inbox = computeInbox(db, roomId, principalId, cursor);
   const eventRows = db.prepare('SELECT * FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC').all(roomId, cursor) as Row[];
   const events = eventRows
@@ -566,29 +610,56 @@ export function inboxCheck(
   return { cursor, latest_seq: inbox.latest_seq, items: inbox.items, events, open_asks: asks };
 }
 
-export function inboxAck(db: DatabaseSync, roomId: string, principalId: string, upTo: number): { cursor: number; latest_seq: number } {
+export function inboxAck(db: DatabaseSync, roomId: string, principalId: string, upTo: number, sessionId?: string | null): { cursor: number; latest_seq: number } {
+  let cursorValue: number;
+  if (principalKind(db, principalId) === 'agent') {
+    const session = requireRoomSessionForAgent(db, roomId, principalId, sessionId);
+    const latestSeq = latestEventSeq(db, roomId);
+    const next = Math.min(Math.max(Math.floor(upTo), 0), latestSeq);
+    setSessionCursor(db, roomId, session.id, next);
+    return { cursor: getSessionCursor(db, roomId, session.id), latest_seq: latestSeq };
+  }
   assertMember(db, roomId, principalId);
+  const room = getRoomOrThrow(db, roomId);
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
   const latestSeq = latestEventSeq(db, roomId);
   const next = Math.min(Math.max(Math.floor(upTo), 0), latestSeq);
   const now = nowIso();
   db.prepare(
     'INSERT INTO cursors (room_id, principal_id, last_seq, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(room_id, principal_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq), updated_at = excluded.updated_at'
   ).run(roomId, principalId, next, now);
-  return { cursor: getCursor(db, roomId, principalId), latest_seq: latestSeq };
+  cursorValue = getCursor(db, roomId, principalId);
+  return { cursor: cursorValue, latest_seq: latestSeq };
 }
 
-export function listRoomsFor(db: DatabaseSync, principalId: string): Room[] {
-  const rows = db
+export function listRoomsFor(db: DatabaseSync, principalId: string, sessionId?: string | null): Room[] {
+  const kind = principalKind(db, principalId);
+  let boundRoomId: string | null = null;
+  if (kind === 'agent' && sessionId) {
+    boundRoomId = requireAgentSession(db, principalId, sessionId).room_id;
+  }
+  let rows = db
     .prepare(
       'SELECT r.* FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.principal_id = ? AND m.removed_at IS NULL ORDER BY r.created_at DESC'
     )
     .all(principalId) as Row[];
+  if (kind === 'agent') {
+    rows = rows.filter((row) => String(row.status) !== 'archived');
+    if (boundRoomId) rows = rows.filter((row) => String(row.id) === boundRoomId);
+  }
   return rows.map((row) => {
     const room = mapRoom(row);
-    const cursor = getCursor(db, room.id, principalId);
+    const cursor = kind === 'agent'
+      ? boundRoomId === room.id && sessionId
+        ? getSessionCursor(db, room.id, sessionId)
+        : inheritedSessionCursor(db, room.id, principalId)
+      : getCursor(db, room.id, principalId);
     const inbox = computeInbox(db, room.id, principalId, cursor);
     const openAsks = Number((db.prepare("SELECT COUNT(*) AS c FROM asks WHERE room_id = ? AND status = 'open'").get(room.id) as Row).c);
-    return { ...room, unread_count: inbox.items.length, open_ask_count: openAsks };
+    const myOpenAsks = (db.prepare("SELECT assignees_json FROM asks WHERE room_id = ? AND status = 'open'").all(room.id) as Row[]).filter((ask) =>
+      parseJson<string[]>(String(ask.assignees_json ?? '[]'), []).includes(principalId)
+    ).length;
+    return { ...room, unread_count: inbox.items.length, open_ask_count: openAsks, my_open_ask_count: myOpenAsks };
   });
 }
 
@@ -642,7 +713,8 @@ export function buildRoomBrief(db: DatabaseSync, roomId: string, viewerId: strin
       owner_id: room.owner_id,
       moderator_id: room.moderator_id,
       created_at: room.created_at,
-      closed_at: room.closed_at
+      closed_at: room.closed_at,
+      archived_at: room.archived_at
     },
     members,
     decisions,
@@ -694,7 +766,7 @@ export function getRoomBrief(hub: HubDb, roomId: string, viewerId: string): Room
   return brief;
 }
 
-export function resumeThread(hub: HubDb, roomId: string, threadId: string, actorId: string): { thread_id: string; resumed: true } {
+export function resumeThread(hub: HubDb, roomId: string, threadId: string, actorId: string, sessionId?: string | null): { thread_id: string; resumed: true } {
   if (!isModeratorOrOwner(hub.db, roomId, actorId)) throw new HubError('FORBIDDEN', 'only owner or moderator may resume a paused thread');
   const room = getRoomOrThrow(hub.db, roomId);
   assertRoomOpen(room);
@@ -705,8 +777,8 @@ export function resumeThread(hub: HubDb, roomId: string, threadId: string, actor
   hub.db
     .prepare('INSERT INTO thread_resets (room_id, thread_id, after_seq, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(room_id, thread_id) DO UPDATE SET after_seq = excluded.after_seq, created_at = excluded.created_at')
     .run(roomId, threadId, Number(maxRow.m), nowIso());
-  recordAudit(hub.db, { room_id: roomId, actor_id: actorId, action: 'thread_resumed', target: threadId });
-  createEvent(hub.db, roomId, 'thread_resumed', actorId, { thread_id: threadId });
+  recordAudit(hub.db, { room_id: roomId, actor_id: actorId, action: 'thread_resumed', target: threadId, session_id: sessionId ?? null });
+  createEvent(hub.db, roomId, 'thread_resumed', actorId, { thread_id: threadId }, undefined, sessionId);
   return { thread_id: threadId, resumed: true };
 }
 

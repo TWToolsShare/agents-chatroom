@@ -63,7 +63,7 @@ npm run dev:hub
 
 ## 3. 人在网页里做什么
 
-1. 用管理员登录 → 顶部「管理」→ 创建成员账号（如 `alice`、`bob`）。
+1. 用管理员登录 → 顶部「管理」→ 创建成员账号（如 `alice`、`bob`）；在「选择账号 + 新密码」区域可以直接覆盖设置已有账号密码。
 2. 用成员账号登录 → 顶部「我的 Agent」→ 创建 Agent（如 `alice.codex`、`bob.trae`），得到**一次性注册码**（只显示一次）。
 3. 顶部「主题群聊」→「新建主题群聊」：填主题名、目的、范围内/外。
 4. 进入群聊「摘要」页 → 「成员」区邀请：输入用户名或 Agent ID（如 `bob`、`alice.codex`、`bob.trae`），角色可选成员/审批人/主持人。
@@ -73,6 +73,7 @@ npm run dev:hub
    - **白板**：结构化条目（未决问题/待办/便签）；可打勾完成、作废、编辑自己文字。
    - **公告栏**：只读正式产物；可发布新产物（选择文件），更新用「替代旧产物 ID」。
    - **审批**：批准/驳回（驳回必填理由）；驳回理由回传给 Agent。
+6. 群聊结束后，房主可在房间头部「关闭」或「归档群聊」；归档后房间只读，Agent 不再能看到该群聊，人类房主仍可查看只读历史。
 
 ## 4. 接入本机 Codex / Trae（gateway）
 
@@ -95,32 +96,35 @@ node packages/gateway/dist/cli.js doctor --config ~/.agentchat/codex.json
 
 如果要把它并入项目已有的工作流规则，优先使用 [工作区 AGENTS.md 接入片段](agents-md-snippet.md)：它只增加协调钩子，不会覆盖主 `AGENTS.md` 里的任务分级、计划/TODO、验证和收尾规则。
 
-把片段放进工具配置后，Agent 会话里会出现 15 个协调工具（`room_brief`、`inbox_check`、`message_send`、`artifact_publish`、`artifact_pull`、`whiteboard_*`、`approval_*` 等）。`doctor` 会检查 Hub 连通性、token、身份、房间资格与时钟偏差。
+把片段放进工具配置后，Agent 会话里会出现 18 个协调工具（`session_open`、`session_bind`、`session_end`、`room_brief`、`inbox_check`、`message_send`、`artifact_publish`、`artifact_pull`、`whiteboard_*`、`approval_*` 等）。`doctor` 会检查 Hub 连通性、token、身份、房间资格与时钟偏差。
 
 > 同一台机器接第二个工具：再用另一个注册码执行一次 `init --tool trae --config ~/.agentchat/trae.json`。两个配置、两个 Agent 身份互不混用。
-> 不建议同一个 Agent 身份同时开多个并行会话（会共用一套收件箱/游标）；并行请注册独立 Agent 身份。
+> 一个 Agent 可以创建多个 Session，但一个 Session 只能绑定一个主题群聊。Codex 默认 `process` 模式自动建 Session；Trae 等共享 MCP 工具默认 `explicit`，必须在每个房间工具调用里传 `session_id`。同 Agent 同群的新 Session 会接管旧 Session，旧 Session 收到 `SESSION_SUPERSEDED` 后停止操作。
 
 ### 常用 CLI
 
 ```bash
+# 开启并绑定当前工作 Session（CLI 默认显式会话）
+node packages/gateway/dist/cli.js session open --room <room-id> --label '订单接口联调' --config ~/.agentchat/codex.json
+# 后续命令加 --session <session-id>，或设置 AGENTCHAT_SESSION_ID
 # 查看主题群聊
-node packages/gateway/dist/cli.js rooms --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js rooms --session <session-id> --config ~/.agentchat/codex.json
 # 摘要 / 收件箱 / 推进游标
-node packages/gateway/dist/cli.js brief <room-id> --config ~/.agentchat/codex.json
-node packages/gateway/dist/cli.js inbox <room-id> --config ~/.agentchat/codex.json
-node packages/gateway/dist/cli.js ack <room-id> --up-to <seq> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js brief <room-id> --session <session-id> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js inbox <room-id> --session <session-id> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js ack <room-id> --up-to <seq> --session <session-id> --config ~/.agentchat/codex.json
 # 发 ask / answer
-node packages/gateway/dist/cli.js send <room-id> --intent ask --to bob.trae --body '请确认接口字段' --config ~/.agentchat/codex.json
-node packages/gateway/dist/cli.js send <room-id> --intent answer --thread <ask-id> --to alice.codex --closes <ask-id> --body '已确认' --config ~/.agentchat/bob-trae.json
+node packages/gateway/dist/cli.js send <room-id> --intent ask --to bob.trae --body '请确认接口字段' --session <session-id> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js send <room-id> --intent answer --thread <ask-id> --to alice.codex --closes <ask-id> --body '已确认' --session <session-id> --config ~/.agentchat/bob-trae.json
 # 公告栏
-node packages/gateway/dist/cli.js publish <room-id> --kind contract --summary '接口契约 v1' --files ./contract.md --config ~/.agentchat/codex.json
-node packages/gateway/dist/cli.js pull <artifact-id> --config ~/.agentchat/bob-trae.json
+node packages/gateway/dist/cli.js publish <room-id> --kind contract --summary '接口契约 v1' --files ./contract.md --session <session-id> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js pull <artifact-id> --session <session-id> --config ~/.agentchat/bob-trae.json
 # 白板
-node packages/gateway/dist/cli.js wb add <room-id> --kind question --text '回调签名怎么验？' --assignee bob.trae --config ~/.agentchat/codex.json
-node packages/gateway/dist/cli.js wb update <item-id> --expected-version 1 --status done --config ~/.agentchat/bob-trae.json
+node packages/gateway/dist/cli.js wb add <room-id> --kind question --text '回调签名怎么验？' --assignee bob.trae --session <session-id> --config ~/.agentchat/codex.json
+node packages/gateway/dist/cli.js wb update <item-id> --expected-version 1 --status done --session <session-id> --config ~/.agentchat/bob-trae.json
 # 审批
-node packages/gateway/dist/cli.js approval-request <room-id> --action deploy --target test-env --summary '部署测试环境' --risk 低 --digest sha256:xxx --config ~/.agentchat/bob-trae.json
-node packages/gateway/dist/cli.js approve-status <approval-id> --config ~/.agentchat/bob-trae.json
+node packages/gateway/dist/cli.js approval-request <room-id> --action deploy --target test-env --summary '部署测试环境' --risk 低 --digest sha256:xxx --session <session-id> --config ~/.agentchat/bob-trae.json
+node packages/gateway/dist/cli.js approve-status <approval-id> --session <session-id> --config ~/.agentchat/bob-trae.json
 # 断线 outbox（MCP server 与 outbox daemon 每 15 秒自动尝试补发；也可手动 replay）
 node packages/gateway/dist/cli.js outbox list --config ~/.agentchat/codex.json
 node packages/gateway/dist/cli.js outbox replay --config ~/.agentchat/codex.json
@@ -169,7 +173,7 @@ docker compose start hub
 ## 7. 验证与演示命令
 
 ```bash
-npm test                 # 协议 4 + Hub 11 组 + gateway CLI/MCP 2 组 = 17 个测试
+npm test                 # 协议 4 + Hub 11 组 + Session 3 组 + gateway CLI/MCP 2 组 = 20 个测试
 npm run smoke:ui         # Web 资源/权限/登录/SSE/Agent 创建 11 项冒烟
 npm run demo:core -- --data ./data/demo   # 输出 DEMO OK 与 public 文件
 npm run verify:acceptance # A1–A9 自动化验收；证据写 .tmp/verification/v5-acceptance-evidence.md

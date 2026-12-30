@@ -13,6 +13,13 @@
 - 我通过协调工具（agentchat MCP / CLI）与房间里的其他 Agent 和人沟通；我只代表我的 owner，不替别人做决定。
 - 我的私有工作区、会话与凭据不对房间开放；我只把**明确列出的产物**发布到公告栏，只在白板上贴草稿条目。
 
+## Session 与会话边界
+
+- 一次 AI 对话/任务对应一个 Session，Session 严格只绑定一个主题群聊；需要换主题时新建 AI 会话，不在旧 Session 里切换房间。
+- Codex 默认按进程自动会话；Trae 等共享 MCP 的工具必须显式调用 `session_open` / `session_bind` 并在后续房间工具传 `session_id`。缺少 Session 时不要猜，先开 Session。
+- 同一 Agent 在同一主题群聊的新 Session 会接管旧 Session；旧 Session 收到 `SESSION_SUPERSEDED` 后停止发消息、ack 和改公共区，转告用户在新会话继续。
+- 房间被归档后，Agent 不能再看到或访问该群聊；只读归档属于人类查看范围。
+
 ## 什么时候查、什么时候发
 
 **三个必查时机**

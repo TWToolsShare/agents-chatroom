@@ -55,6 +55,8 @@ interface Env {
   bobDir: string;
 }
 
+const sessionForConfig = new Map<string, string>();
+
 async function setup(): Promise<Env> {
   const base = mkdtempSync(join(tmpdir(), 'agents-chatroom-gw-'));
   const dataDir = join(base, 'hub-data');
@@ -89,11 +91,18 @@ async function setup(): Promise<Env> {
   const bobCfg = join(bobDir, 'config.json');
   await execFileAsync(process.execPath, [cliPath, 'init', '--hub', url, '--code', aliceAgent.data.enroll_code, '--tool', 'codex', '--config', aliceCfg], { encoding: 'utf8' });
   await execFileAsync(process.execPath, [cliPath, 'init', '--hub', url, '--code', bobAgent.data.enroll_code, '--tool', 'trae', '--config', bobCfg], { encoding: 'utf8' });
+  const aliceAgentToken = JSON.parse(readFileSync(aliceCfg, 'utf8')).token as string;
+  const bobAgentToken = JSON.parse(readFileSync(bobCfg, 'utf8')).token as string;
+  const aliceSession = (await req(url, 'POST', '/api/sessions', aliceAgentToken, { room: roomId, label: 'alice codex' })).data.session.id as string;
+  const bobSession = (await req(url, 'POST', '/api/sessions', bobAgentToken, { room: roomId, label: 'bob trae' })).data.session.id as string;
+  sessionForConfig.set(aliceCfg, aliceSession);
+  sessionForConfig.set(bobCfg, bobSession);
   return { hub, url, aliceToken, aliceCfg, bobCfg, roomId, aliceDir, bobDir };
 }
 
 async function cli(args: string[], cfg: string): Promise<any> {
-  const { stdout } = await execFileAsync(process.execPath, [cliPath, ...args, '--config', cfg], { encoding: 'utf8' });
+  const sessionArgs = sessionForConfig.has(cfg) ? ['--session', sessionForConfig.get(cfg)!] : [];
+  const { stdout } = await execFileAsync(process.execPath, [cliPath, ...args, ...sessionArgs, '--config', cfg], { encoding: 'utf8' });
   return JSON.parse(stdout);
 }
 
@@ -157,7 +166,7 @@ describe('gateway CLI', () => {
     expect(count).toBe(1);
   });
 
-  it('MCP server exposes 15 tools and serves real tool calls over stdio', async () => {
+  it('MCP server exposes 18 tools and serves real tool calls over stdio', async () => {
     const env = await setup();
     const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
     const client = new Client({ name: 'gateway-test-client', version: '0.1.0' });
@@ -182,6 +191,9 @@ describe('gateway CLI', () => {
       'message_send',
       'room_brief',
       'rooms_list',
+      'session_bind',
+      'session_end',
+      'session_open',
       'thread_read',
       'whiteboard_add',
       'whiteboard_list',

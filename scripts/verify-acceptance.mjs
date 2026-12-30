@@ -29,6 +29,8 @@ let hubBase = '';
 let hub = null;
 let closed = false;
 const results = [];
+const sessionByToken = new Map();
+const sessionForConfig = new Map();
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -37,7 +39,11 @@ function assert(condition, message) {
 async function api(method, path, token, body, raw = false) {
   const res = await fetch(hubBase + path, {
     method,
-    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(token && sessionByToken.has(token) ? { 'x-agentchat-session': sessionByToken.get(token) } : {}),
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {})
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   const text = await res.text();
@@ -52,13 +58,14 @@ async function api(method, path, token, body, raw = false) {
 }
 
 async function cli(args, cfg) {
-  const { stdout } = await execFileAsync(process.execPath, [cliPath, ...args, '--config', cfg], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 });
+  const sessionArgs = sessionForConfig.has(cfg) ? ['--session', sessionForConfig.get(cfg)] : [];
+  const { stdout } = await execFileAsync(process.execPath, [cliPath, ...args, ...sessionArgs, '--config', cfg], { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 });
   return JSON.parse(stdout);
 }
 
 function makeConfig(hubUrl, agentId, token, tool, file) {
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify({ hub_url: hubUrl, agent_id: agentId, token, tool }, null, 2), { encoding: 'utf8', mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ hub_url: hubUrl, agent_id: agentId, token, tool, session_mode: 'explicit' }, null, 2), { encoding: 'utf8', mode: 0o600 });
 }
 
 async function run(id, name, fn) {
@@ -117,6 +124,12 @@ async function main() {
   // The enroll codes were consumed via /api/enroll above, so write the returned tokens directly to config files.
   makeConfig(hubBase, aliceAgent.data.agent.id, aliceCodexToken, 'codex', aliceCfg);
   makeConfig(hubBase, bobAgent.data.agent.id, bobTraeToken, 'trae', bobCfg);
+  const aliceSession = (await api('POST', '/api/sessions', aliceCodexToken, { room: roomId, label: 'acceptance alice' })).data.session.id;
+  const bobSession = (await api('POST', '/api/sessions', bobTraeToken, { room: roomId, label: 'acceptance bob' })).data.session.id;
+  sessionByToken.set(aliceCodexToken, aliceSession);
+  sessionByToken.set(bobTraeToken, bobSession);
+  sessionForConfig.set(aliceCfg, aliceSession);
+  sessionForConfig.set(bobCfg, bobSession);
   const doctorAlice = await cli(['doctor'], aliceCfg);
   assert(doctorAlice.ok === true && doctorAlice.agent_id === 'alice.codex', 'doctor alice failed');
   const doctorBob = await cli(['doctor'], bobCfg);
@@ -272,11 +285,12 @@ async function main() {
     await client.connect(transport);
     try {
       const listed = await client.listTools();
-      assert(listed.tools.length === 15, `expected 15 MCP tools, got ${listed.tools.length}`);
+      assert(listed.tools.length === 18, `expected 18 MCP tools, got ${listed.tools.length}`);
       const names = listed.tools.map((t) => t.name);
       assert(names.includes('message_send') && names.includes('whiteboard_update') && names.includes('approval_check'), 'missing expected MCP tool');
       const call = async (name, args = {}) => {
-        const result = await client.callTool({ name, arguments: args });
+        const withSession = ['whoami', 'session_open', 'session_bind', 'session_end'].includes(name) ? args : { ...args, session_id: aliceSession };
+        const result = await client.callTool({ name, arguments: withSession });
         assert(!result.isError, `${name} via MCP failed: ${JSON.stringify(result.content)}`);
         return JSON.parse(result.content[0].text);
       };
@@ -289,7 +303,7 @@ async function main() {
       const ib = await call('inbox_check', { room: roomId });
       await call('inbox_ack', { room: roomId, up_to: ib.latest_seq });
       await call('thread_read', { room: roomId });
-      await call('message_send', { room: roomId, intent: 'fyi', to: ['bob.trae'], body: 'MCP 15 工具验证消息' });
+      await call('message_send', { room: roomId, intent: 'fyi', to: ['bob.trae'], body: 'MCP 18 工具验证消息' });
       const pub = await call('artifact_publish', { room: roomId, summary: 'MCP 发布验证', files: [specPath], kind: 'spec' });
       await call('artifact_list', { room: roomId });
       const pulled = await call('artifact_pull', { artifact_id: pub.artifact.id });
@@ -305,7 +319,7 @@ async function main() {
       await client.close();
     }
     assert(existsSync(join(root, 'docs/agent-charter.md')), 'agent-charter.md missing');
-    return '公约包含信任边界与草稿/结论规则；MCP 真实经 stdio 调用全部 15 工具（含发布/拉取/白板/审批）';
+    return '公约包含信任边界与草稿/结论规则；MCP 真实经 stdio 调用 18 工具（含 Session/发布/拉取/白板/审批）';
   });
 
   await run('A9', '白板（草稿、权限、版本冲突、上限、快照）', async () => {

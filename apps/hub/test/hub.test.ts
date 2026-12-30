@@ -36,11 +36,12 @@ afterEach(async () => {
 });
 
 async function makeReq(baseUrl: string) {
-  return async (method: string, path: string, token?: string | null, body?: unknown) => {
+  return async (method: string, path: string, token?: string | null, body?: unknown, extraHeaders: Record<string, string> = {}) => {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
       headers: {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...extraHeaders,
         ...(body !== undefined ? { 'content-type': 'application/json' } : {})
       },
       body: body !== undefined ? JSON.stringify(body) : undefined
@@ -115,6 +116,29 @@ async function bootstrap(): Promise<TestCtx> {
     const added = await req('POST', `/api/rooms/${roomId}/members`, aliceToken, role ? { principal_id: principal, role } : { principal_id: principal });
     expect(added.status).toBe(201);
   }
+  const baseReq = req;
+  const sessionByTokenRoom = new Map<string, string>();
+  const reqWithSessions: TestCtx['req'] = async (method, path, token, body) => {
+    const headers: Record<string, string> = {};
+    if (token === aliceEnroll.data.token || token === bobEnroll.data.token) {
+      const roomMatch = path.match(/^\/api\/rooms\/([^/?]+)/);
+      const secondary = /^\/api\/(whiteboard|artifacts|approvals)\//.test(path) ? roomId : null;
+      const roomIdForPath = roomMatch ? decodeURIComponent(roomMatch[1]!) : secondary;
+      if (roomIdForPath) {
+        const key = `${token}|${roomIdForPath}`;
+        let sid = sessionByTokenRoom.get(key);
+        if (!sid) {
+          const opened = await baseReq('POST', '/api/sessions', token, { room: roomIdForPath });
+          if (opened.status === 201) {
+            sid = opened.data.session.id as string;
+            sessionByTokenRoom.set(key, sid);
+          }
+        }
+        if (sid) headers['x-agentchat-session'] = sid;
+      }
+    }
+    return baseReq(method, path, token, body, headers);
+  };
   return {
     hub,
     dataDir,
@@ -125,7 +149,7 @@ async function bootstrap(): Promise<TestCtx> {
     aliceCodexToken: aliceEnroll.data.token,
     bobTraeToken: bobEnroll.data.token,
     roomId,
-    req,
+    req: reqWithSessions,
     close: async () => {
       /* closed via afterEach context */
     }
@@ -485,8 +509,14 @@ describe('Hub core', () => {
     const c = await bootstrap();
     const sent = await c.req('POST', `/api/rooms/${c.roomId}/messages`, c.aliceCodexToken, { intent: 'fyi', to: ['bob.trae'], body: 'sse replay test', idempotency_key: 'sse-1' });
     expect(sent.status).toBe(201);
+    await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobTraeToken);
+    const sessions = await c.req('GET', '/api/sessions', c.bobTraeToken);
+    const bobSession = sessions.data.sessions.find((s: any) => s.status === 'active' && s.room_id === c.roomId);
     const controller = new AbortController();
-    const res = await fetch(`${c.hub.url}/api/events?token=${encodeURIComponent(c.bobTraeToken)}&room=${encodeURIComponent(c.roomId)}&after_seq=0`, { signal: controller.signal });
+    const res = await fetch(`${c.hub.url}/api/events?token=${encodeURIComponent(c.bobTraeToken)}&room=${encodeURIComponent(c.roomId)}&after_seq=0`, {
+      headers: { 'x-agentchat-session': bobSession.id },
+      signal: controller.signal
+    });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
@@ -523,11 +553,17 @@ describe('Hub core', () => {
 
   it('scopes SSE live broadcasts to the subscribed room', async () => {
     const c = await bootstrap();
+    await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobTraeToken);
+    const bobSessions = await c.req('GET', '/api/sessions', c.bobTraeToken);
+    const bobSession = bobSessions.data.sessions.find((s: any) => s.status === 'active' && s.room_id === c.roomId);
     const room2 = await c.req('POST', '/api/rooms', c.aliceToken, { title: 'SSE 第二群', purpose: '隔离测试', scope_in: '隔离', scope_out: '无' });
     const room2Id = room2.data.room.id;
     expect((await c.req('POST', `/api/rooms/${room2Id}/members`, c.aliceToken, { principal_id: 'bob.trae' })).status).toBe(201);
     const controller = new AbortController();
-    const res = await fetch(`${c.hub.url}/api/events?token=${encodeURIComponent(c.bobTraeToken)}&room=${encodeURIComponent(c.roomId)}&after_seq=0`, { signal: controller.signal });
+    const res = await fetch(`${c.hub.url}/api/events?token=${encodeURIComponent(c.bobTraeToken)}&room=${encodeURIComponent(c.roomId)}&after_seq=0`, {
+      headers: { 'x-agentchat-session': bobSession.id },
+      signal: controller.signal
+    });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();

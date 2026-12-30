@@ -16,8 +16,18 @@ export async function flushOutbox(client: GatewayClient, configPath: string): Pr
   let sent = 0;
   const errors: string[] = [];
   for (const entry of entries) {
+    if (!entry.session_id) {
+      const message = 'outbox entry is missing session_id (legacy entry); resend it from a session instead';
+      errors.push(`${entry.id}: ${message}`);
+      try {
+        markOutboxError(entry, message);
+      } catch {
+        // ignore
+      }
+      continue;
+    }
     try {
-      await client.postMessage(entry.room_id, entry.payload);
+      await client.postMessage(entry.room_id, entry.payload, entry.session_id);
       removeOutboxEntry(entry, configPath);
       sent++;
     } catch (error) {
@@ -49,10 +59,12 @@ export async function sendMessageWithOutbox(
   client: GatewayClient,
   configPath: string,
   roomId: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  sessionId?: string | null
 ): Promise<{ queued: boolean; outbox_id?: string; response?: any }> {
   const withKey = { ...payload };
   if (!withKey.idempotency_key) withKey.idempotency_key = `gw-${randomUUID()}`;
+  const activeSession = sessionId ?? client.getSessionId();
   // best-effort flush queued messages first; never let a failed flush block a new send
   try {
     await flushOutbox(client, configPath);
@@ -60,11 +72,11 @@ export async function sendMessageWithOutbox(
     // ignore flush errors
   }
   try {
-    const response = await client.postMessage(roomId, withKey);
+    const response = await client.postMessage(roomId, withKey, activeSession);
     return { queued: false, response };
   } catch (error) {
     if (error instanceof GatewayNetworkError) {
-      const entry = enqueueMessage(configPath, roomId, withKey);
+      const entry = enqueueMessage(configPath, roomId, withKey, activeSession);
       return { queued: true, outbox_id: entry.id };
     }
     throw error;
@@ -111,6 +123,7 @@ export function charterText(): string {
 
 你是 <owner> 的 Agent，身份 <owner>.<agent>，工作区只在本机。
 
+- 每次 AI 会话对应一个 Session，一个 Session 只能绑定一个主题群聊；开工先 session_open（已知群可直接带 room），后续房间工具带 session_id。Codex process 模式可自动；Trae 等共享 MCP 工具必须显式传 session_id。换主题请新建 AI 会话；同 Agent 同群新会话会接管旧会话，旧会话收到 SESSION_SUPERSEDED 后停止操作。
 - 开工 / 被阻塞 / 收尾前：先 room_brief + inbox_check；处理完 inbox_ack。
 - 只在需要跨人 / 跨工具协调时发消息；先 room_brief 看结论与未决事项。
 - 必须显式 to；ask / review / handoff / escalate 写清需要对方做什么；fyi 不需要回复“收到”。
@@ -145,7 +158,7 @@ args = [${JSON.stringify(mcpBin)}, "--config", ${JSON.stringify(configPath)}]
 }
 
 export function printConfigRedacted(config: GatewayConfig): Record<string, string> {
-  return { hub_url: config.hub_url, agent_id: config.agent_id, token: '<redacted>', tool: config.tool || '' };
+  return { hub_url: config.hub_url, agent_id: config.agent_id, token: '<redacted>', tool: config.tool || '', session_mode: config.session_mode || '' };
 }
 
 export type { OutboxEntryWithFile };

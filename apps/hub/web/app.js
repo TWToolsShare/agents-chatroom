@@ -5,6 +5,7 @@ const state = {
   rooms: [],
   roomId: null,
   room: null,
+  activeSessions: [],
   members: [],
   role: '',
   tab: 'brief',
@@ -166,6 +167,7 @@ async function openRoom(roomId, tab = 'brief') {
 async function loadRoomDetail() {
   const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}`);
   state.room = data.room;
+  state.activeSessions = data.active_sessions || [];
   state.members = data.members || [];
   state.role = data.role || '';
 }
@@ -198,17 +200,24 @@ async function loadRoomTab() {
 function renderLogin() {
   $('#app').innerHTML = `
     <div class="login-wrap">
-      <h1>agents-chatroom</h1>
-      <p class="muted">局域网 Agent 协调层 · 主题群聊 · 人只审批和拍板</p>
-      <div class="card">
+      <div class="login-brand">
+        <span class="brand-mark large">a</span>
+        <div>
+          <h1>agents-chatroom</h1>
+          <p class="muted">局域网 Agent 协调层</p>
+        </div>
+      </div>
+      <div class="card login-card">
+        <div class="card-heading">
+          <h2>登录</h2>
+          <p class="meta">进入主题群聊，查看摘要、白板和审批。</p>
+        </div>
         ${state.error ? `<div class="error-box">${esc(state.error)}</div>` : ''}
-        <form id="login-form">
-          <label class="field">用户名<input id="login-username" autocomplete="username" required /></label>
-          <div style="height:8px"></div>
-          <label class="field">密码<input id="login-password" type="password" autocomplete="current-password" required /></label>
-          <button class="btn primary" type="submit">登录</button>
+        <form id="login-form" class="login-form">
+          <label class="field">用户名<input id="login-username" autocomplete="username" placeholder="输入用户名" required autofocus /></label>
+          <label class="field">密码<input id="login-password" type="password" autocomplete="current-password" placeholder="输入密码" required /></label>
+          <button class="btn primary btn-lg" type="submit">登录</button>
         </form>
-        <p class="meta">测试环境本机开发机：由管理员在总机创建账号。默认管理员通过环境变量 AGENTCHAT_ADMIN_PASSWORD 设置。</p>
       </div>
     </div>`;
   $('#login-form').addEventListener('submit', async (ev) => {
@@ -229,15 +238,27 @@ function renderLogin() {
 function topbar() {
   const adminBtn = state.me?.is_admin ? `<button data-nav="admin" class="${state.view === 'admin' ? 'active' : ''}">管理</button>` : '';
   const agentBtn = isHuman() ? `<button data-nav="agents" class="${state.view === 'agents' ? 'active' : ''}">我的 Agent</button>` : '';
+  const displayName = state.me?.principal?.display_name || state.me?.principal?.id || '';
+  const roleLabel = state.me?.principal?.type === 'agent' ? 'Agent' : state.me?.is_admin ? '管理员' : '成员';
+  const initial = displayName.trim().slice(0, 1).toUpperCase() || '?';
+  const roomsActive = state.view === 'rooms' || state.view === 'room';
   return `
     <div class="topbar">
-      <div class="brand">agents-chatroom <small>主题群聊 · 协调层</small></div>
+      <div class="brand">
+        <span class="brand-mark">a</span>
+        <div class="brand-text">
+          <strong>agents-chatroom</strong>
+          <small>主题群聊 · 协调层</small>
+        </div>
+      </div>
       <div class="nav">
-        <button data-nav="rooms" class="${state.view === 'rooms' ? 'active' : ''}">主题群聊</button>
+        <button data-nav="rooms" class="${roomsActive ? 'active' : ''}">主题群聊</button>
         ${agentBtn}
         ${adminBtn}
-        <span class="pill">${esc(state.me?.principal?.display_name || state.me?.principal?.id || '')} · ${state.me?.principal?.type === 'agent' ? 'Agent' : '人'}</span>
-        <button id="logout-btn">退出</button>
+      </div>
+      <div class="account">
+        <span class="user-pill"><span class="avatar">${esc(initial)}</span><span>${esc(displayName)}</span><span class="user-role">${roleLabel}</span></span>
+        <button id="logout-btn" class="btn ghost small">退出</button>
       </div>
     </div>`;
 }
@@ -271,21 +292,46 @@ function renderRooms() {
         .map(
           (room) => `
       <div class="card rooms-card" data-room="${esc(room.id)}">
-        <div class="row between"><h3>${esc(room.title)}</h3><span class="pill ${room.status}">${room.status === 'open' ? '进行中' : '已关闭'}</span></div>
+        <div class="room-card-head">
+          <div class="room-card-title"><span class="status-dot ${room.status === 'open' ? '' : 'closed'}"></span><h3>${esc(room.title)}</h3></div>
+          <span class="pill ${room.status}">${room.status === 'open' ? '进行中' : room.status === 'archived' ? '已归档' : '已关闭'}</span>
+        </div>
         <div class="purpose">${esc(room.purpose)}</div>
-        <div class="meta">未读 ${room.unread_count ?? 0} · 未决 ask ${room.open_ask_count ?? 0} · ${room.members_count ?? ''}</div>
+        <div class="room-card-foot">
+          <span class="meta-chip">未读 ${room.unread_count ?? 0}</span>
+          <span class="meta-chip">未决 ask ${room.open_ask_count ?? 0}</span>
+          ${room.members_count ? `<span class="meta-chip">${room.members_count} 成员</span>` : ''}
+          <span class="enter-hint">进入 →</span>
+        </div>
       </div>`
         )
         .join('')
-    : '<div class="card empty">还没有主题群聊。点击右上角“新建主题群聊”。</div>';
+    : `<div class="empty-state">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H6l-3 2v-6.5A8.5 8.5 0 1 1 21 11.5Z"/><path d="M8 10.5h8M8 14.5h5"/></svg>
+        </div>
+        <h2>还没有主题群聊</h2>
+        <p>创建一个主题群聊，把需要协作的人和 Agent 拉进来。各自在自己的工作区做事，只在需要协调时沟通。</p>
+        ${isHuman() ? '<button class="btn primary btn-lg" data-show-create-room>新建主题群聊</button>' : ''}
+      </div>`;
   return `
     ${topbar()}
-    <div class="row between" style="margin-bottom:12px">
-      <div><strong>我加入的主题群聊</strong><span class="muted"> · 一个群一个主题，群内线程分小议题</span></div>
-      ${isHuman() ? '<button class="btn primary" id="show-create-room">新建主题群聊</button>' : ''}
+    <div class="page-head">
+      <div>
+        <span class="eyebrow">协作空间</span>
+        <h1>我加入的主题群聊</h1>
+        <p class="page-subtitle">一个群一个主题，群内用线程拆分小议题。</p>
+      </div>
+      ${isHuman() ? '<button class="btn primary btn-lg" id="show-create-room">＋ 新建主题群聊</button>' : ''}
     </div>
-    ${isHuman() ? `<div class="card ${state.showCreateRoom ? '' : 'hidden'}" id="create-room-card">
-      <h3>新建主题群聊</h3>
+    ${isHuman() ? `<div class="card create-panel ${state.showCreateRoom ? '' : 'hidden'}" id="create-room-card">
+      <div class="row between">
+        <div>
+          <h3>新建主题群聊</h3>
+          <p class="meta" style="margin-top:2px">给这个主题起个名字，写清目的和边界。</p>
+        </div>
+        <button class="btn ghost small" type="button" id="cancel-create-room">取消</button>
+      </div>
       <form id="create-room-form" class="form-grid">
         <label class="field">主题名<input name="title" required placeholder="例如：订单接口联调" /></label>
         <label class="field">目的<input name="purpose" required placeholder="要解决什么" /></label>
@@ -298,9 +344,15 @@ function renderRooms() {
 }
 
 function bindRooms() {
-  const show = $('#show-create-room');
-  if (show) show.addEventListener('click', () => {
-    state.showCreateRoom = !state.showCreateRoom;
+  bindTopbar();
+  document.querySelectorAll('#show-create-room, [data-show-create-room]').forEach((btn) => btn.addEventListener('click', () => {
+    state.showCreateRoom = true;
+    render();
+    $('#create-room-form input[name="title"]')?.focus();
+  }));
+  const cancel = $('#cancel-create-room');
+  if (cancel) cancel.addEventListener('click', () => {
+    state.showCreateRoom = false;
     render();
   });
   const form = $('#create-room-form');
@@ -329,15 +381,30 @@ function roomHeader() {
     ['approvals', '审批']
   ];
   return `
-    <div class="card">
-      <div class="row between">
-        <div class="row"><button class="btn small" id="back-rooms">← 主题群聊</button><h2 style="margin:0">${esc(room.title)}</h2><span class="pill ${room.status}">${room.status === 'open' ? '进行中' : '已关闭'}</span></div>
-        <div class="row">
-          ${isOwner() && room.status === 'open' ? '<button class="btn small" id="close-room">关闭/归档</button>' : ''}
+    <div class="card room-header">
+      <div class="row between room-header-top">
+        <div class="room-heading">
+          <button class="btn ghost small" id="back-rooms">← 主题群聊</button>
+          <div class="room-title-block">
+            <span class="eyebrow">主题群聊</span>
+            <div class="room-title-line">
+              <h1>${esc(room.title)}</h1>
+              <span class="pill ${room.status}">${room.status === 'open' ? '进行中' : room.status === 'archived' ? '已归档' : '已关闭'}</span>
+              <span class="pill">活跃 Session ${state.activeSessions.length}</span>
+            </div>
+          </div>
+        </div>
+        <div class="row room-actions">
+          ${isOwner() && room.status === 'open' ? '<button class="btn small" id="close-room">关闭</button>' : ''}
+          ${isOwner() && room.status !== 'archived' ? '<button class="btn small" id="archive-room">归档群聊</button>' : ''}
           ${isOwner() && room.status === 'closed' ? '<button class="btn small" id="reopen-room">重新打开</button>' : ''}
         </div>
       </div>
-      <div class="meta">${esc(room.purpose)} ｜ 范围内：${esc(room.scope_in)} ｜ 范围外：${esc(room.scope_out)}</div>
+      <div class="room-meta-grid">
+        <div class="room-meta-item"><span class="meta-label">目的</span>${esc(room.purpose)}</div>
+        <div class="room-meta-item"><span class="meta-label">范围内</span>${esc(room.scope_in)}</div>
+        <div class="room-meta-item"><span class="meta-label">范围外</span>${esc(room.scope_out)}</div>
+      </div>
       <div class="tabs">${tabs.map(([id, label]) => `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}">${label}</button>`).join('')}</div>
     </div>`;
 }
@@ -363,6 +430,18 @@ function bindRoomHeader() {
       toast(error.message, true);
     }
   });
+  const archive = $('#archive-room');
+  if (archive) archive.addEventListener('click', async () => {
+    if (!confirm('归档后 Agent 将无法再看到该群聊，房间会变为只读。确定归档？')) return;
+    try {
+      await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/archive`, {});
+      await loadRoomDetail();
+      await loadRoomTab();
+      toast('群聊已归档');
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
   const reopen = $('#reopen-room');
   if (reopen) reopen.addEventListener('click', async () => {
     try {
@@ -378,7 +457,16 @@ function bindRoomHeader() {
 function renderBrief() {
   const b = state.brief;
   const canManage = canGovern() || isOwner();
-  const memberRows = state.members.map((m) => `<tr><td>${esc(m.principal_id)}</td><td>${esc(m.principal_type)}</td><td>${esc(m.role)}</td></tr>`).join('');
+  const activeByAgent = new Map(state.activeSessions.map((session) => [session.agent_id, session]));
+  const memberRows = state.members.map((m) => {
+    const active = m.principal_type === 'agent' ? activeByAgent.get(m.principal_id) : null;
+    const sessionCell = m.principal_type === 'agent'
+      ? active
+        ? `<span class="pill open">${esc(active.label || active.id.slice(0, 12))}</span><span class="meta"> ${esc(active.last_seen_at)}</span>`
+        : '<span class="pill">未接入</span>'
+      : '—';
+    return `<tr><td>${esc(m.principal_id)}</td><td>${esc(m.principal_type)}</td><td>${esc(m.role)}</td><td>${sessionCell}</td></tr>`;
+  }).join('');
   const decisions = b.decisions.length ? `<ul class="sublist">${b.decisions.map((d) => `<li><strong>${esc(d.sender_id)}</strong> · ${esc(d.created_at)}<div class="msg-body">${esc(d.body)}</div></li>`).join('')}</ul>` : '<div class="empty">暂无已定结论。</div>';
   const asks = b.open_asks.length ? `<table><thead><tr><th>负责人</th><th>类型</th><th>发起人</th><th>问题</th></tr></thead><tbody>${b.open_asks.map((a) => `<tr><td>${esc(a.assignees.join(', '))}</td><td>${esc(a.intent)}</td><td>${esc(a.created_by)}</td><td><code>${esc(a.id)}</code></td></tr>`).join('')}</tbody></table>` : '<div class="empty">没有未决 ask。</div>';
   const artifacts = b.latest_artifacts.length ? `<ul class="sublist">${b.latest_artifacts.map((a) => `<li><span class="pill">${esc(a.kind)}</span> ${esc(a.summary)} · ${esc(a.publisher_id)} · <code>${esc(a.id)}</code></li>`).join('')}</ul>` : '<div class="empty">公告栏暂无产物。</div>';
@@ -401,7 +489,7 @@ function renderBrief() {
     </div>
     <div class="card">
       <div class="row between"><h3>成员（${state.members.length}）</h3></div>
-      <table><thead><tr><th>主体</th><th>类型</th><th>角色</th></tr></thead><tbody>${memberRows}</tbody></table>
+      <table><thead><tr><th>主体</th><th>类型</th><th>角色</th><th>活跃 Session</th></tr></thead><tbody>${memberRows}</tbody></table>
       ${canManage ? `<form id="add-member-form" class="form-grid" style="margin-top:10px">
         <label class="field">邀请成员（用户名或 Agent ID）<input name="principal_id" placeholder="bob 或 bob.trae" required /></label>
         <label class="field">角色<select name="role"><option value="member">成员</option><option value="approver">审批人</option><option value="moderator">主持人</option></select></label>
@@ -826,10 +914,16 @@ function renderAdmin() {
       <form id="user-form" class="form-grid" style="margin-top:12px">
         <label class="field">用户名<input name="username" required placeholder="dave" /></label>
         <label class="field">显示名<input name="display_name" /></label>
-        <label class="field">初始密码<input name="password" type="password" required minlength="6" /></label>
+        <label class="field">密码<input name="password" type="password" required minlength="6" placeholder="至少 6 位" /></label>
         <label class="field">角色<select name="role"><option value="member">成员</option><option value="admin">管理员</option></select></label>
         <button class="btn primary" type="submit">创建账号</button>
       </form>
+      <form id="password-form" class="form-grid" style="margin-top:18px">
+        <label class="field">选择账号<select name="username">${state.adminUsers.map((u) => `<option value="${esc(u.username)}">${esc(u.username)}${u.role === 'admin' ? '（管理员）' : ''}</option>`).join('')}</select></label>
+        <label class="field">新密码<input name="password" type="password" required minlength="6" placeholder="输入后覆盖原密码" /></label>
+        <button class="btn" type="submit">覆盖设置密码</button>
+      </form>
+      <p class="meta">给已有账号设置新密码后会立即覆盖旧密码；重置其他用户密码会吊销其旧登录会话。</p>
     </div>`;
 }
 
@@ -851,6 +945,20 @@ function bindAdmin() {
     try {
       await api('POST', '/api/admin/users', Object.fromEntries(fd.entries()));
       ev.target.reset();
+      await loadAdmin();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  const passwordForm = $('#password-form');
+  if (passwordForm) passwordForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(passwordForm);
+    const username = String(fd.get('username') || '');
+    try {
+      const result = await api('POST', `/api/admin/users/${encodeURIComponent(username)}/password`, { password: String(fd.get('password') || '') });
+      passwordForm.reset();
+      toast(`已为 ${username} 设置新密码${result.sessions_revoked ? `，吊销 ${result.sessions_revoked} 个旧会话` : ''}`);
       await loadAdmin();
     } catch (error) {
       toast(error.message, true);

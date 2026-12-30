@@ -19,9 +19,16 @@ export function openHubDb(dataDir: string): HubDb {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
-  migrate(db);
   migrateMessagesIdempotency(db);
+  migrate(db);
   return { db, dataDir, blobsDir, publicDir };
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  if (!columns.some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 function migrateMessagesIdempotency(db: DatabaseSync): void {
@@ -117,7 +124,8 @@ function migrate(db: DatabaseSync): void {
       status TEXT NOT NULL DEFAULT 'open',
       policy_json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL,
-      closed_at TEXT
+      closed_at TEXT,
+      archived_at TEXT
     );
     CREATE TABLE IF NOT EXISTS room_members (
       room_id TEXT NOT NULL REFERENCES rooms(id),
@@ -136,6 +144,7 @@ function migrate(db: DatabaseSync): void {
       actor_id TEXT NOT NULL,
       payload_json TEXT NOT NULL,
       created_at TEXT NOT NULL,
+      session_id TEXT,
       UNIQUE (room_id, seq)
     );
     CREATE TABLE IF NOT EXISTS messages (
@@ -152,6 +161,7 @@ function migrate(db: DatabaseSync): void {
       artifacts_json TEXT NOT NULL DEFAULT '[]',
       idempotency_key TEXT NOT NULL,
       created_at TEXT NOT NULL,
+      session_id TEXT,
       UNIQUE (room_id, seq),
       UNIQUE (room_id, sender_id, idempotency_key)
     );
@@ -198,7 +208,8 @@ function migrate(db: DatabaseSync): void {
       summary TEXT NOT NULL,
       manifest_json TEXT NOT NULL,
       supersedes TEXT,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      session_id TEXT
     );
     CREATE TABLE IF NOT EXISTS artifact_files (
       id TEXT PRIMARY KEY,
@@ -220,7 +231,8 @@ function migrate(db: DatabaseSync): void {
       version INTEGER NOT NULL DEFAULT 1,
       refs_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      session_id TEXT
     );
     CREATE TABLE IF NOT EXISTS whiteboard_revisions (
       item_id TEXT NOT NULL REFERENCES whiteboard_items(id),
@@ -231,6 +243,7 @@ function migrate(db: DatabaseSync): void {
       refs_json TEXT NOT NULL,
       edited_by TEXT NOT NULL,
       edited_at TEXT NOT NULL,
+      session_id TEXT,
       PRIMARY KEY (item_id, version)
     );
     CREATE TABLE IF NOT EXISTS approvals (
@@ -248,7 +261,8 @@ function migrate(db: DatabaseSync): void {
       reason TEXT,
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      decided_at TEXT
+      decided_at TEXT,
+      session_id TEXT
     );
     CREATE TABLE IF NOT EXISTS audit_log (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,7 +272,31 @@ function migrate(db: DatabaseSync): void {
       action TEXT NOT NULL,
       target TEXT,
       detail_json TEXT,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      session_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS agent_sessions (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL REFERENCES agents(id),
+      room_id TEXT REFERENCES rooms(id),
+      status TEXT NOT NULL DEFAULT 'active',
+      label TEXT,
+      client TEXT,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      ended_at TEXT,
+      superseded_by TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_sessions_active_room
+      ON agent_sessions(agent_id, room_id)
+      WHERE status = 'active' AND room_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_agent_sessions_room ON agent_sessions(room_id, status);
+    CREATE TABLE IF NOT EXISTS agent_session_cursors (
+      room_id TEXT NOT NULL REFERENCES rooms(id),
+      session_id TEXT NOT NULL REFERENCES agent_sessions(id),
+      last_seq INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (room_id, session_id)
     );
     CREATE TABLE IF NOT EXISTS room_templates (
       id TEXT PRIMARY KEY,
@@ -274,6 +312,14 @@ function migrate(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_whiteboard_room_status ON whiteboard_items(room_id, status);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
   `);
+  ensureColumn(db, 'rooms', 'archived_at', 'TEXT');
+  ensureColumn(db, 'events', 'session_id', 'TEXT');
+  ensureColumn(db, 'messages', 'session_id', 'TEXT');
+  ensureColumn(db, 'artifacts', 'session_id', 'TEXT');
+  ensureColumn(db, 'whiteboard_items', 'session_id', 'TEXT');
+  ensureColumn(db, 'whiteboard_revisions', 'session_id', 'TEXT');
+  ensureColumn(db, 'approvals', 'session_id', 'TEXT');
+  ensureColumn(db, 'audit_log', 'session_id', 'TEXT');
 }
 
 export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {

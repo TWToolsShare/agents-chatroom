@@ -69,10 +69,14 @@ function usage(): string {
   return `agentchat — agents-chatroom gateway CLI
 
 用法：
-  agentchat init --hub <url> --code <一次性注册码> --tool codex|trae|claude|other [--config <path>]
+  agentchat init --hub <url> --code <一次性注册码> --tool codex|trae|claude|other [--session-mode process|explicit] [--config <path>]
   agentchat doctor [--config <path>]
   agentchat config set --hub <url> | config show
   agentchat charter
+  agentchat session open [--room <room>] [--label <text>]
+  agentchat session bind <session-id> --room <room>
+  agentchat session end <session-id>
+  agentchat session list
   agentchat rooms
   agentchat brief <room>
   agentchat inbox <room>
@@ -89,6 +93,7 @@ function usage(): string {
   agentchat approve-status <approval-id>
   agentchat outbox list | outbox replay | outbox drop <id> | outbox daemon [--interval-ms <n>]
 
+房间命令需要 Session：传 --session <id> 或设置 AGENTCHAT_SESSION_ID。
 默认配置：~/.agentchat/config.json（或 --config / AGENTCHAT_CONFIG）。
 `;
 }
@@ -96,7 +101,8 @@ function usage(): string {
 function clientFor(parsed: Parsed): { client: GatewayClient; configPath: string } {
   const configPath = resolveConfigPath(parsed.configPath);
   const config = loadConfig(parsed.configPath);
-  return { client: new GatewayClient(config), configPath };
+  const sessionId = parsed.flags.session || process.env.AGENTCHAT_SESSION_ID || undefined;
+  return { client: new GatewayClient(config, sessionId), configPath };
 }
 
 function mcpEntryPath(): string {
@@ -121,9 +127,12 @@ async function main(): Promise<void> {
     const code = flags.code;
     const tool = (flags.tool || 'other').toLowerCase();
     if (!hub || !code) throw new Error('init requires --hub <url> and --code <enroll-code>');
+    const sessionMode = flags['session-mode'] || (tool === 'codex' ? 'process' : 'explicit');
+    if (sessionMode !== 'process' && sessionMode !== 'explicit') throw new Error('--session-mode must be process or explicit');
     const result = await publicEnroll(hub, code);
-    const saved = saveConfig({ hub_url: hub.replace(/\/+$/, ''), agent_id: result.agent.id, token: result.token, tool }, configPath);
+    const saved = saveConfig({ hub_url: hub.replace(/\/+$/, ''), agent_id: result.agent.id, token: result.token, tool, session_mode: sessionMode }, configPath);
     process.stdout.write(`已接入：${result.agent.id}（${result.agent.display_name}/${result.agent.tool}）\n配置已保存：${saved}（权限 0600）\n\n`);
+    process.stdout.write(`会话模式：${sessionMode}\n`);
     process.stdout.write(`把下面配置片段加入你的工具（${tool}）：\n\n${mcpSnippet(tool, mcpEntryPath(), saved)}\n`);
     process.stdout.write(`协调公约片段（加入工具的规则文件，如 AGENTS.md / CLAUDE.md / Trae Rules）：\n\n${charterText()}\n`);
     process.stdout.write(`下一步：运行 agentchat doctor${parsed.configPath ? ` --config ${parsed.configPath}` : ''}\n`);
@@ -155,11 +164,41 @@ async function main(): Promise<void> {
       hub_url: config.hub_url,
       agent_id: config.agent_id,
       principal: doctor.principal,
+      session_mode: config.session_mode,
       rooms: doctor.rooms,
       clock_skew_ms: skewMs,
       checks: ['hub_reachable', 'token_valid', 'identity_match', 'rooms_loaded']
     });
     return;
+  }
+  if (cmd === 'session') {
+    const sub = positional[0] ?? 'list';
+    const { client } = clientFor(parsed);
+    if (sub === 'list') {
+      printJson(await client.listSessions());
+      return;
+    }
+    if (sub === 'open') {
+      const payload: Record<string, unknown> = {};
+      if (flags.room) payload.room = flags.room;
+      if (flags.label) payload.label = flags.label;
+      if (flags.client) payload.client = flags.client;
+      printJson(await client.openSession(payload));
+      return;
+    }
+    if (sub === 'bind') {
+      const sessionId = positional[1];
+      if (!sessionId || !flags.room) throw new Error('session bind requires <session-id> --room <room>');
+      printJson(await client.bindSession(sessionId, flags.room));
+      return;
+    }
+    if (sub === 'end') {
+      const sessionId = positional[1];
+      if (!sessionId) throw new Error('session end requires <session-id>');
+      printJson(await client.endSession(sessionId));
+      return;
+    }
+    throw new Error(`unknown session subcommand: ${sub}`);
   }
   if (cmd === 'outbox') {
     const sub = positional[0] ?? 'list';

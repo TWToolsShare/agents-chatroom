@@ -14,7 +14,7 @@ export function artifactPublicDir(hub: HubDb, roomId: string, artifactId: string
 
 export function publishArtifact(
   hub: HubDb,
-  input: { roomId: string; publisherId: string; raw: unknown }
+  input: { roomId: string; publisherId: string; raw: unknown; sessionId?: string | null }
 ): Artifact {
   const parsed = ArtifactPublishInputSchema.safeParse(input.raw);
   if (!parsed.success) {
@@ -90,7 +90,7 @@ export function publishArtifact(
   };
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('INSERT INTO artifacts (id, room_id, publisher_id, kind, summary, manifest_json, supersedes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+    db.prepare('INSERT INTO artifacts (id, room_id, publisher_id, kind, summary, manifest_json, supersedes, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
       artifactId,
       input.roomId,
       input.publisherId,
@@ -98,7 +98,8 @@ export function publishArtifact(
       value.summary,
       JSON.stringify(manifest),
       value.supersedes ?? null,
-      createdAt
+      createdAt,
+      input.sessionId ?? null
     );
     for (let i = 0; i < decoded.length; i++) {
       const file = decoded[i]!;
@@ -125,6 +126,7 @@ export function publishArtifact(
     actor_id: input.publisherId,
     action: 'artifact_published',
     target: artifactId,
+    session_id: input.sessionId ?? null,
     detail: { kind: value.kind, summary: value.summary, supersedes: value.supersedes ?? null, files: filesMeta.map((f) => ({ name: f.name, sha256: f.sha256, size: f.size })) }
   });
   return getArtifact(db, artifactId)!;
@@ -180,7 +182,8 @@ export function mapArtifact(row: Row): Artifact {
     summary: String(row.summary),
     supersedes: row.supersedes ? String(row.supersedes) : null,
     created_at: String(row.created_at),
-    manifest
+    manifest,
+    session_id: row.session_id ? String(row.session_id) : null
   };
 }
 

@@ -33,15 +33,29 @@ function safeFilename(name: string): string {
 }
 
 export class GatewayClient {
-  constructor(public readonly config: GatewayConfig) {}
+  private sessionId?: string;
 
-  async request<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+  constructor(public readonly config: GatewayConfig, sessionId?: string) {
+    this.sessionId = sessionId;
+  }
+
+  setSessionId(sessionId?: string): void {
+    this.sessionId = sessionId;
+  }
+
+  getSessionId(): string | undefined {
+    return this.sessionId;
+  }
+
+  async request<T = any>(method: string, path: string, body?: unknown, sessionId?: string | null): Promise<T> {
+    const activeSession = sessionId ?? this.sessionId;
     let res: Response;
     try {
       res = await fetch(`${this.config.hub_url}${path}`, {
         method,
         headers: {
           authorization: `Bearer ${this.config.token}`,
+          ...(activeSession ? { 'x-agentchat-session': activeSession } : {}),
           ...(body !== undefined ? { 'content-type': 'application/json' } : {})
         },
         body: body !== undefined ? JSON.stringify(body) : undefined
@@ -71,73 +85,95 @@ export class GatewayClient {
     return this.request('GET', '/api/doctor');
   }
 
-  listRooms() {
-    return this.request('GET', '/api/rooms');
+  openSession(payload: Record<string, unknown> = {}) {
+    return this.request('POST', '/api/sessions', payload);
   }
 
-  getRoom(roomId: string) {
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}`);
+  listSessions() {
+    return this.request('GET', '/api/sessions');
   }
 
-  getBrief(roomId: string) {
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/brief`);
+  getSession(sessionId: string) {
+    return this.request('GET', `/api/sessions/${encodeURIComponent(sessionId)}`);
   }
 
-  inboxCheck(roomId: string) {
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/inbox`);
+  bindSession(sessionId: string, room: string) {
+    return this.request('POST', `/api/sessions/${encodeURIComponent(sessionId)}/bind`, { room });
   }
 
-  inboxAck(roomId: string, upTo: number) {
-    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/inbox/ack`, { up_to: upTo });
+  endSession(sessionId: string) {
+    return this.request('POST', `/api/sessions/${encodeURIComponent(sessionId)}/end`, {});
   }
 
-  threadRead(roomId: string, thread?: string, after = 0, limit = 100) {
+  listRooms(sessionId?: string | null) {
+    return this.request('GET', '/api/rooms', undefined, sessionId);
+  }
+
+  getRoom(roomId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}`, undefined, sessionId);
+  }
+
+  getBrief(roomId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/brief`, undefined, sessionId);
+  }
+
+  inboxCheck(roomId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/inbox`, undefined, sessionId);
+  }
+
+  inboxAck(roomId: string, upTo: number, sessionId?: string | null) {
+    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/inbox/ack`, { up_to: upTo }, sessionId);
+  }
+
+  threadRead(roomId: string, thread?: string, after = 0, limit = 100, sessionId?: string | null) {
     const params = new URLSearchParams();
     if (thread) params.set('thread', thread);
     if (after) params.set('after', String(after));
     params.set('limit', String(limit));
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/messages?${params.toString()}`);
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/messages?${params.toString()}`, undefined, sessionId);
   }
 
-  postMessage(roomId: string, payload: Record<string, unknown>) {
-    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/messages`, payload);
+  postMessage(roomId: string, payload: Record<string, unknown>, sessionId?: string | null) {
+    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/messages`, payload, sessionId);
   }
 
-  publishArtifact(roomId: string, payload: Record<string, unknown>) {
-    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/artifacts`, payload);
+  publishArtifact(roomId: string, payload: Record<string, unknown>, sessionId?: string | null) {
+    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/artifacts`, payload, sessionId);
   }
 
-  listArtifacts(roomId: string) {
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/artifacts`);
+  listArtifacts(roomId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/artifacts`, undefined, sessionId);
   }
 
-  whiteboardList(roomId: string, filter: Record<string, string | undefined> = {}) {
+  whiteboardList(roomId: string, filter: Record<string, string | undefined> = {}, sessionId?: string | null) {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filter)) if (value) params.set(key, value);
     const qs = params.toString();
-    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/whiteboard${qs ? `?${qs}` : ''}`);
+    return this.request('GET', `/api/rooms/${encodeURIComponent(roomId)}/whiteboard${qs ? `?${qs}` : ''}`, undefined, sessionId);
   }
 
-  whiteboardAdd(roomId: string, payload: Record<string, unknown>) {
-    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/whiteboard`, payload);
+  whiteboardAdd(roomId: string, payload: Record<string, unknown>, sessionId?: string | null) {
+    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/whiteboard`, payload, sessionId);
   }
 
-  whiteboardUpdate(itemId: string, payload: Record<string, unknown>) {
-    return this.request('PATCH', `/api/whiteboard/${encodeURIComponent(itemId)}`, payload);
+  whiteboardUpdate(itemId: string, payload: Record<string, unknown>, sessionId?: string | null) {
+    return this.request('PATCH', `/api/whiteboard/${encodeURIComponent(itemId)}`, payload, sessionId);
   }
 
-  approvalRequest(roomId: string, payload: Record<string, unknown>) {
-    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/approvals`, payload);
+  approvalRequest(roomId: string, payload: Record<string, unknown>, sessionId?: string | null) {
+    return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/approvals`, payload, sessionId);
   }
 
-  approvalCheck(approvalId: string) {
-    return this.request('GET', `/api/approvals/${encodeURIComponent(approvalId)}`);
+  approvalCheck(approvalId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/approvals/${encodeURIComponent(approvalId)}`, undefined, sessionId);
   }
 
-  async pullArtifact(artifactId: string, cacheDir: string): Promise<{ artifact_id: string; dir: string; files: Array<{ name: string; path: string; sha256: string; size: number; verified: boolean }> }> {
+  async pullArtifact(artifactId: string, cacheDir: string, sessionId?: string | null): Promise<{ artifact_id: string; dir: string; files: Array<{ name: string; path: string; sha256: string; size: number; verified: boolean }> }> {
     const bundle = await this.request<{ artifact: any; files: Array<{ meta: { id: string; name: string; sha256: string; size: number; media_type: string }; content_base64: string }> }>(
       'GET',
-      `/api/artifacts/${encodeURIComponent(artifactId)}/bundle`
+      `/api/artifacts/${encodeURIComponent(artifactId)}/bundle`,
+      undefined,
+      sessionId
     );
     const dir = join(cacheDir, safeFilename(artifactId));
     mkdirSync(dir, { recursive: true });

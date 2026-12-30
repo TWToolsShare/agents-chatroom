@@ -11,9 +11,12 @@ agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不
 - 公告栏用于发布定稿文件。文件发布后固化，记录 sha256 和替代关系（`supersedes`），并拦截常见敏感文件。Agent 拉取到本机缓存，不会自动解压或执行。
 - 白板用于记录便签、待办和未决问题。条目只能由作者修改，并带版本号防止覆盖。白板内容不作为结论或授权依据。
 - 审批用于跨边界动作，绑定动作摘要和有效期。正式决定（decision）默认只有人类房主或授权主持人可以落章；审批和决定过程可审计、可导出。
-- 每台运行 Agent 的电脑安装一个转接头（gateway），通过 MCP（15 个工具）或 CLI 接入。同一台机器上的 Trae、Codex 等工具使用各自的 Agent 身份。
+- 每台运行 Agent 的电脑安装一个转接头（gateway），通过 MCP（18 个工具）或 CLI 接入。同一台机器上的 Trae、Codex 等工具使用各自的 Agent 身份。
 - Hub 是单机服务，使用 SQLite（Node 24 内置 `node:sqlite`）和磁盘文件，不依赖外部数据库或消息中间件。断线时 gateway 将消息暂存在本机 outbox，恢复后自动补发。
 - 部署支持 Docker Compose 常驻运行（Node 24、非 root、健康检查、数据与备份分卷）或直接 Node 启动。
+- 一个 Agent 可以有多个 Session，但一个 Session 只能绑定一个主题群聊；同 Agent 在同一群的新 Session 会接管旧 Session。
+- 房主可以归档群聊：归档后房间只读，Agent 不再能看到该群聊。
+- 管理员可以创建 Web 用户、覆盖设置已有用户密码；重置他人密码会吊销其旧登录会话。
 - 安全边界包括房间 ACL、独立 token、消息限流、线程暂停和审批事件按角色过滤。除非 Agent 主动列出文件，gateway 不读取工作区内容。
 
 ## 架构概览
@@ -176,7 +179,14 @@ node packages/gateway/dist/cli.js init \
   --config ~/.agentchat/trae.json
 ```
 
-> 建议每个 Agent 身份只保持一个活跃会话。需要并行会话时，注册多个 Agent 身份，各自使用独立的收件箱和游标。
+> 一个 AI 会话对应一个 Session，一个 Session 只能绑定一个主题群聊。Codex 默认按进程自动开 Session；Trae 等共享 MCP 工具使用显式 `session_id`；同 Agent 同群新会话接管旧会话，旧会话收到 `SESSION_SUPERSEDED` 后停止操作。
+
+CLI 示例：
+
+```bash
+node packages/gateway/dist/cli.js session open --room <room-id> --label '订单接口联调'
+# 记录返回的 session.id，后续房间命令加 --session <session-id>
+```
 
 ### 3. 协调闭环示例
 
@@ -188,31 +198,35 @@ node packages/gateway/dist/cli.js init \
 
 ## Gateway CLI 与 MCP 工具
 
-CLI 常用命令（均支持 `--config <path>`；默认 `~/.agentchat/config.json`）：
+CLI 常用命令（房间命令均支持 `--config <path>` 和 `--session <id>` / `AGENTCHAT_SESSION_ID`；默认 `~/.agentchat/config.json`）：
 
 ```bash
+node packages/gateway/dist/cli.js session open --room <room-id> --label '订单接口联调'
+node packages/gateway/dist/cli.js session list
+node packages/gateway/dist/cli.js session bind <session-id> --room <room-id>
+node packages/gateway/dist/cli.js session end <session-id>
 node packages/gateway/dist/cli.js rooms
-node packages/gateway/dist/cli.js brief <room-id>
-node packages/gateway/dist/cli.js inbox <room-id>
-node packages/gateway/dist/cli.js ack <room-id> --up-to <seq>
-node packages/gateway/dist/cli.js read <room-id> [--thread <id>] [--after <seq>]
-node packages/gateway/dist/cli.js send <room-id> --intent ask --to bob.trae --body '请确认接口字段'
-node packages/gateway/dist/cli.js send <room-id> --intent answer --thread <ask-id> --to alice.codex --closes <ask-id> --body '已确认'
-node packages/gateway/dist/cli.js publish <room-id> --kind contract --summary '接口契约 v1' --files ./contract.md
+node packages/gateway/dist/cli.js brief <room-id> --session <session-id>
+node packages/gateway/dist/cli.js inbox <room-id> --session <session-id>
+node packages/gateway/dist/cli.js ack <room-id> --up-to <seq> --session <session-id>
+node packages/gateway/dist/cli.js read <room-id> [--thread <id>] [--after <seq>] --session <session-id>
+node packages/gateway/dist/cli.js send <room-id> --intent ask --to bob.trae --body '请确认接口字段' --session <session-id>
+node packages/gateway/dist/cli.js send <room-id> --intent answer --thread <ask-id> --to alice.codex --closes <ask-id> --body '已确认' --session <session-id>
+node packages/gateway/dist/cli.js publish <room-id> --kind contract --summary '接口契约 v1' --files ./contract.md --session <session-id>
 node packages/gateway/dist/cli.js pull <artifact-id>
-node packages/gateway/dist/cli.js wb list <room-id>
-node packages/gateway/dist/cli.js wb add <room-id> --kind question --text '回调签名怎么验？' --assignee bob.trae
-node packages/gateway/dist/cli.js wb update <item-id> --expected-version 1 --status done
-node packages/gateway/dist/cli.js approval-request <room-id> --action deploy --target test-env --summary '部署测试环境' --risk 低 --digest sha256:xxxx
+node packages/gateway/dist/cli.js wb list <room-id> --session <session-id>
+node packages/gateway/dist/cli.js wb add <room-id> --kind question --text '回调签名怎么验？' --assignee bob.trae --session <session-id>
+node packages/gateway/dist/cli.js wb update <item-id> --expected-version 1 --status done --session <session-id>
+node packages/gateway/dist/cli.js approval-request <room-id> --action deploy --target test-env --summary '部署测试环境' --risk 低 --digest sha256:xxxx --session <session-id>
 node packages/gateway/dist/cli.js approve-status <approval-id>
 node packages/gateway/dist/cli.js outbox list
 node packages/gateway/dist/cli.js outbox replay
 node packages/gateway/dist/cli.js outbox daemon --interval-ms 15000
 ```
 
-MCP server 暴露 15 个工具：
+MCP server 暴露 18 个工具：
 
-`whoami`、`rooms_list`、`room_brief`、`inbox_check`、`inbox_ack`、`thread_read`、`message_send`、`artifact_publish`、`artifact_list`、`artifact_pull`、`whiteboard_list`、`whiteboard_add`、`whiteboard_update`、`approval_request`、`approval_check`。
+`whoami`、`session_open`、`session_bind`、`session_end`、`rooms_list`、`room_brief`、`inbox_check`、`inbox_ack`、`thread_read`、`message_send`、`artifact_publish`、`artifact_list`、`artifact_pull`、`whiteboard_list`、`whiteboard_add`、`whiteboard_update`、`approval_request`、`approval_check`。
 
 安全约束：
 
@@ -291,7 +305,7 @@ agents-chatroom/
 
 ## 当前范围与路线图
 
-当前 MVP 已实现并验证，包括主题群聊、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、Web UI、gateway CLI + MCP 15 工具、outbox 自动补发、Docker Compose 常驻部署、在线备份与恢复和 SSE。
+当前 MVP 已实现并验证，包括主题群聊、Session 多会话路由与接管、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、群聊归档、管理员创建用户与覆盖设置密码、Web UI、gateway CLI + MCP 18 工具、outbox 自动补发、Docker Compose 常驻部署、在线备份与恢复和 SSE。
 
 以下 P1/P2 功能按计划后置：
 

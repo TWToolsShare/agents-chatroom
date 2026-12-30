@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const PROTOCOL_VERSION = '0.1.0';
+export const PROTOCOL_VERSION = '0.2.0';
 
 export const INTENTS = [
   'fyi',
@@ -26,7 +26,7 @@ export const WHITEBOARD_STATUSES = ['open', 'done', 'dropped'] as const;
 export type WhiteboardStatus = (typeof WHITEBOARD_STATUSES)[number];
 export const WhiteboardStatusSchema = z.enum(WHITEBOARD_STATUSES);
 
-export const ROOM_STATUSES = ['open', 'closed'] as const;
+export const ROOM_STATUSES = ['open', 'closed', 'archived'] as const;
 export type RoomStatus = (typeof ROOM_STATUSES)[number];
 
 export const MEMBER_ROLES = ['owner', 'moderator', 'approver', 'member'] as const;
@@ -54,6 +54,13 @@ export const ERROR_CODES = [
   'RATE_LIMITED',
   'THREAD_PAUSED',
   'ROOM_CLOSED',
+  'ROOM_ARCHIVED',
+  'SESSION_REQUIRED',
+  'SESSION_NOT_FOUND',
+  'SESSION_ENDED',
+  'SESSION_ALREADY_BOUND',
+  'SESSION_NOT_BOUND',
+  'SESSION_SUPERSEDED',
   'NOT_FOUND',
   'CONFLICT',
   'INTERNAL_ERROR'
@@ -122,8 +129,26 @@ export interface Room {
   policy_json: string;
   created_at: string;
   closed_at: string | null;
+  archived_at: string | null;
   unread_count?: number;
   open_ask_count?: number;
+  my_open_ask_count?: number;
+}
+
+export const AGENT_SESSION_STATUSES = ['active', 'ended', 'superseded'] as const;
+export type AgentSessionStatus = (typeof AGENT_SESSION_STATUSES)[number];
+
+export interface AgentSession {
+  id: string;
+  agent_id: string;
+  room_id: string | null;
+  status: AgentSessionStatus;
+  label: string | null;
+  client: string | null;
+  created_at: string;
+  last_seen_at: string;
+  ended_at: string | null;
+  superseded_by: string | null;
 }
 
 export interface RoomMember {
@@ -150,6 +175,7 @@ export interface Message {
   artifacts: string[];
   idempotency_key: string;
   created_at: string;
+  session_id?: string | null;
 }
 
 export interface Ask {
@@ -183,6 +209,7 @@ export interface Artifact {
   supersedes: string | null;
   created_at: string;
   manifest: { files: ArtifactFileMeta[]; total_bytes: number; schema: string };
+  session_id?: string | null;
 }
 
 export interface WhiteboardItem {
@@ -197,6 +224,7 @@ export interface WhiteboardItem {
   refs: string[];
   created_at: string;
   updated_at: string;
+  session_id?: string | null;
 }
 
 export interface Approval {
@@ -215,10 +243,11 @@ export interface Approval {
   expires_at: string;
   created_at: string;
   decided_at: string | null;
+  session_id?: string | null;
 }
 
 export interface RoomBrief {
-  room: Pick<Room, 'id' | 'title' | 'purpose' | 'scope_in' | 'scope_out' | 'status' | 'owner_id' | 'moderator_id' | 'created_at' | 'closed_at'>;
+  room: Pick<Room, 'id' | 'title' | 'purpose' | 'scope_in' | 'scope_out' | 'status' | 'owner_id' | 'moderator_id' | 'created_at' | 'closed_at' | 'archived_at'>;
   members: Array<{ principal_id: string; principal_type: string; display_name: string; role: string }>;
   decisions: Array<{ id: string; thread_id: string; sender_id: string; body: string; created_at: string; seq: number }>;
   open_asks: Array<{ id: string; thread_id: string; created_by: string; assignees: string[]; intent: string; blocking: boolean; created_at: string }>;
@@ -245,6 +274,27 @@ export const CreateAgentInputSchema = z.object({
 
 export const EnrollInputSchema = z.object({
   code: z.string().min(8).max(200)
+});
+
+export const CreateUserInputSchema = z.object({
+  username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9_-]+$/),
+  password: z.string().min(6).max(256),
+  display_name: z.string().trim().max(80).optional(),
+  role: z.enum(['member', 'admin']).optional()
+});
+
+export const SetUserPasswordInputSchema = z.object({
+  password: z.string().min(6).max(256)
+});
+
+export const SessionOpenInputSchema = z.object({
+  room: z.string().trim().min(1).max(120).optional(),
+  label: z.string().trim().max(120).optional(),
+  client: z.string().trim().max(40).optional()
+});
+
+export const SessionBindInputSchema = z.object({
+  room: z.string().trim().min(1).max(120)
 });
 
 export const CreateRoomInputSchema = z.object({

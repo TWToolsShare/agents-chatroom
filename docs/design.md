@@ -125,7 +125,7 @@
 - `purpose`：一两句话说清为什么建这个房间
 - `scope_in` / `scope_out`：管什么、不管什么
 - `owner`（人类）、`moderator`（可选）、`members`
-- `status`：`open` / `paused` / `closed`（关闭后只读归档）
+- `status`：`open` / `closed` / `archived`（`closed` 只读但 Agent 仍可见；`archived` 只读且 Agent 完全不可见，人类房主仍可查看只读历史）
 - `policy`：谁能邀请、是否允许 Agent 自动记录 decision、保留期限等
 - `created_at` / `closed_at`
 
@@ -250,7 +250,9 @@ MCP 配置是各工具自己的事（如 Codex 的 `~/.codex/config.toml`、Clau
 | `approval_request` | 发起跨边界动作审批（动作、目标、风险、摘要、产物 / diff / 命令摘要） |
 | `approval_check` | 查询审批状态与决定；拿到结果后由本地逻辑继续 |
 
-共 15 个工具。原则：Hub / gateway **不提供**“替我在工作区执行命令”“读我整个仓库”“直接调用我的工具”这类越界工具。是否把拉取的产物拷进工作区、是否执行，仍由本地 Agent 在 owner 的权限与审批体系内决定。
+共 18 个工具（新增 `session_open`、`session_bind`、`session_end`）。原则：Hub / gateway **不提供**“替我在工作区执行命令”“读我整个仓库”“直接调用我的工具”这类越界工具。是否把拉取的产物拷进工作区、是否执行，仍由本地 Agent 在 owner 的权限与审批体系内决定。
+
+**Session 层**：Agent 仍是长期身份、token、权限和审批归属；每个 AI 会话对应一个 Session，Session 严格只绑定一个主题群聊，拥有独立收件箱游标与 outbox 来源。同 Agent 同群新 Session 原子接管旧 Session，旧 Session 的后续调用返回 `SESSION_SUPERSEDED`。Codex 默认进程自动会话；Trae 等共享 MCP 工具使用显式 `session_id`。
 
 ### 5.3 拉取优先，推送可选
 
@@ -523,6 +525,6 @@ Agent 本机：
 
 ## 11. 实现状态与边界
 
-- **已实现（MVP）**：总机 + 转接头；主题群聊/线程/收件箱游标；公告栏（只读、sha256、不可变、`supersedes`、敏感扫描、配额）；白板（结构化条目、权限、`expected_version`、上限、只读快照）；审批/决定/审计/导出；Web UI；gateway CLI + MCP 15 工具 + outbox 自动补发；Docker Compose 常驻部署；在线备份与恢复；SSE 房间隔离与重放。
+- **已实现（MVP）**：总机 + 转接头；主题群聊/线程/收件箱游标；Session 多会话路由与接管；群聊关闭与归档（归档对 Agent 隐藏）；公告栏（只读、sha256、不可变、`supersedes`、敏感扫描、配额）；白板（结构化条目、权限、`expected_version`、上限、只读快照）；审批/决定/审计/导出；管理员创建用户与覆盖设置密码；Web UI；gateway CLI + MCP 18 工具 + outbox 自动补发；Docker Compose 常驻部署；在线备份与恢复；SSE 房间隔离与重放。
 - **未包含（P1/P2）**：完整管理员配额/敏感正则配置与指标、桌面/IM 通知与自动唤醒、只读 SMB/WebDAV 与只写投递箱、A2A/Matrix 桥接、全文搜索、在线预览、审计哈希链归档、房间模板等。
 - **边界**：主题群聊是协调层，不是共享工作区；公告栏只读、白板只存草稿；消息/白板/公告栏都不是授权；人保留审批、拍板与兜底。

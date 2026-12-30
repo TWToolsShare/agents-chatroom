@@ -26,7 +26,8 @@ export function mapWhiteboardItem(row: Row): WhiteboardItem {
     version: Number(row.version),
     refs: parseJson<string[]>(String(row.refs_json ?? '[]'), []),
     created_at: String(row.created_at),
-    updated_at: String(row.updated_at)
+    updated_at: String(row.updated_at),
+    session_id: row.session_id ? String(row.session_id) : null
   };
 }
 
@@ -69,7 +70,7 @@ export function getWhiteboardItem(db: DatabaseSync, itemId: string): WhiteboardI
 
 export function addWhiteboardItem(
   hub: HubDb,
-  input: { roomId: string; authorId: string; raw: unknown }
+  input: { roomId: string; authorId: string; raw: unknown; sessionId?: string | null }
 ): WhiteboardItem {
   const parsed = WhiteboardAddInputSchema.safeParse(input.raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid whiteboard item', parsed.error.flatten());
@@ -93,14 +94,14 @@ export function addWhiteboardItem(
   try {
     hub.db
       .prepare(
-        'INSERT INTO whiteboard_items (id, room_id, kind, text, author_id, assignee_id, status, version, refs_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)'
+        'INSERT INTO whiteboard_items (id, room_id, kind, text, author_id, assignee_id, status, version, refs_json, created_at, updated_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)'
       )
-      .run(id, input.roomId, value.kind, value.text, input.authorId, value.assignee ?? null, 'open', JSON.stringify(refs), now, now);
+      .run(id, input.roomId, value.kind, value.text, input.authorId, value.assignee ?? null, 'open', JSON.stringify(refs), now, now, input.sessionId ?? null);
     hub.db
       .prepare(
-        'INSERT INTO whiteboard_revisions (item_id, version, text, status, assignee_id, refs_json, edited_by, edited_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO whiteboard_revisions (item_id, version, text, status, assignee_id, refs_json, edited_by, edited_at, session_id) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(id, value.text, 'open', value.assignee ?? null, JSON.stringify(refs), input.authorId, now);
+      .run(id, value.text, 'open', value.assignee ?? null, JSON.stringify(refs), input.authorId, now, input.sessionId ?? null);
     hub.db.exec('COMMIT');
   } catch (error) {
     hub.db.exec('ROLLBACK');
@@ -111,6 +112,7 @@ export function addWhiteboardItem(
     actor_id: input.authorId,
     action: 'whiteboard_added',
     target: id,
+    session_id: input.sessionId ?? null,
     detail: { kind: value.kind, assignee: value.assignee ?? null }
   });
   writeWhiteboardPublic(hub, input.roomId);
@@ -119,7 +121,7 @@ export function addWhiteboardItem(
 
 export function updateWhiteboardItem(
   hub: HubDb,
-  input: { itemId: string; actorId: string; raw: unknown; canGovern: boolean }
+  input: { itemId: string; actorId: string; raw: unknown; canGovern: boolean; sessionId?: string | null }
 ): WhiteboardItem {
   const item = getWhiteboardItem(hub.db, input.itemId);
   if (!item) throw new HubError('NOT_FOUND', `whiteboard item not found: ${input.itemId}`);
@@ -177,9 +179,9 @@ export function updateWhiteboardItem(
     }
     hub.db
       .prepare(
-        'INSERT INTO whiteboard_revisions (item_id, version, text, status, assignee_id, refs_json, edited_by, edited_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO whiteboard_revisions (item_id, version, text, status, assignee_id, refs_json, edited_by, edited_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(item.id, nextVersion, nextText, nextStatus, nextAssignee, JSON.stringify(nextRefs), input.actorId, now);
+      .run(item.id, nextVersion, nextText, nextStatus, nextAssignee, JSON.stringify(nextRefs), input.actorId, now, input.sessionId ?? null);
     hub.db.exec('COMMIT');
   } catch (error) {
     hub.db.exec('ROLLBACK');
@@ -190,6 +192,7 @@ export function updateWhiteboardItem(
     actor_id: input.actorId,
     action: 'whiteboard_updated',
     target: item.id,
+    session_id: input.sessionId ?? null,
     detail: {
       version: nextVersion,
       changed: {

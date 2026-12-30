@@ -7,6 +7,7 @@ export interface GatewayConfig {
   agent_id: string;
   token: string;
   tool?: string;
+  session_mode?: 'process' | 'explicit';
 }
 
 export function resolveConfigPath(explicit?: string): string {
@@ -22,7 +23,13 @@ export function loadConfig(explicit?: string): GatewayConfig {
   if (!existsSync(path)) throw new Error(`config not found: ${path}; run agentchat init first`);
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<GatewayConfig>;
   if (!parsed.hub_url || !parsed.agent_id || !parsed.token) throw new Error(`invalid config: ${path}`);
-  return { hub_url: String(parsed.hub_url).replace(/\/+$/, ''), agent_id: String(parsed.agent_id), token: String(parsed.token), tool: parsed.tool ? String(parsed.tool) : undefined };
+  const tool = parsed.tool ? String(parsed.tool) : undefined;
+  const sessionMode = parsed.session_mode === 'process' || parsed.session_mode === 'explicit'
+    ? parsed.session_mode
+    : tool === 'codex'
+      ? 'process'
+      : 'explicit';
+  return { hub_url: String(parsed.hub_url).replace(/\/+$/, ''), agent_id: String(parsed.agent_id), token: String(parsed.token), tool, session_mode: sessionMode };
 }
 
 export function saveConfig(config: GatewayConfig, explicit?: string): string {
