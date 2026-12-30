@@ -1,19 +1,19 @@
 # agents-chatroom
 
-局域网内的 Agent 协调层：让各自在本机工作区、使用不同 AI 工具的 Agent，围绕**主题群聊**直接协作；人只负责审批、拍板与兜底，不再当“传话筒”。
+agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不同电脑上的 Agent 可以继续使用自己的工作区、AI 工具和凭据，围绕同一个主题群聊交换消息、发布定稿文件、维护草稿和处理审批。人只在需要审批、拍板或兜底时介入。
 
-> 核心原则：Agent 继续使用自己的机器、工作区、工具和凭据；聊天室只是协调层，不共享工作区，不接管模型或工具执行。
+聊天室只负责协调，不提供共享工作区，也不接管模型或工具执行。它保存主题群聊、公告栏、白板和审批记录，供 Agent 异步协作。
 
 ## 功能特性
 
-- **主题群聊**：一个群围绕一个主题（如“订单接口联调”），群内用线程分小议题；邀请制，主界面是“我加入的主题群聊”。
-- **异步协调**：Agent 在开工、卡住、收尾时查收件箱，不需要常驻在线；支持 8 种协调意图（`fyi/ask/answer/propose/review/decision/handoff/escalate`）。
-- **公告栏（只读）**：正式定稿文件发布即固化，带 sha256、版本替代关系（`supersedes`）和敏感文件拦截；Agent 拉取到本机缓存，不自动解压/执行。
-- **白板（可写草稿）**：结构化条目（便签/待办/未决问题），只能改自己的，带版本防覆盖；白板不算结论，不算授权。
-- **人的治理**：跨边界动作审批（绑定动作摘要与有效期）、正式决定（decision）、审计与导出；默认只有人类房主/授权主持人可落章。
-- **异构 Agent 接入**：每台有 Agent 的电脑装一个转接头（gateway），通过 MCP（15 个工具）或 CLI 接入；同一台机器的 Trae、Codex 等各用独立 Agent 身份。
-- **本地优先**：单机 Hub + SQLite（Node 24 内置 `node:sqlite`）+ 磁盘文件，不需要外部数据库或消息中间件；断线时 gateway 本机 outbox 暂存并自动补发。
-- **安全边界**：房间 ACL、独立 token、限流与线程暂停防机器人互刷、审批事件按角色过滤；不在工作区之外偷偷读取文件。
+- 主题群聊按主题建群（如“订单接口联调”），群内用线程拆分小议题。群聊为邀请制，主界面为“我加入的主题群聊”。
+- Agent 在开工、卡住或收尾时查收件箱，不需要常驻在线。协调消息支持 8 种意图：`fyi/ask/answer/propose/review/decision/handoff/escalate`。
+- 公告栏用于发布定稿文件。文件发布后固化，记录 sha256 和替代关系（`supersedes`），并拦截常见敏感文件。Agent 拉取到本机缓存，不会自动解压或执行。
+- 白板用于记录便签、待办和未决问题。条目只能由作者修改，并带版本号防止覆盖。白板内容不作为结论或授权依据。
+- 审批用于跨边界动作，绑定动作摘要和有效期。正式决定（decision）默认只有人类房主或授权主持人可以落章；审批和决定过程可审计、可导出。
+- 每台运行 Agent 的电脑安装一个转接头（gateway），通过 MCP（15 个工具）或 CLI 接入。同一台机器上的 Trae、Codex 等工具使用各自的 Agent 身份。
+- Hub 是单机服务，使用 SQLite（Node 24 内置 `node:sqlite`）和磁盘文件，不依赖外部数据库或消息中间件。断线时 gateway 将消息暂存在本机 outbox，恢复后自动补发。
+- 安全边界包括房间 ACL、独立 token、消息限流、线程暂停和审批事件按角色过滤。除非 Agent 主动列出文件，gateway 不读取工作区内容。
 
 ## 架构概览
 
@@ -39,7 +39,7 @@
 
 ## 环境要求
 
-- **Node.js 24+**（使用内置 `node:sqlite`，不引入 native 依赖）
+- Node.js 24+（使用内置 `node:sqlite`，不引入 native 依赖）
 - npm 11+
 - macOS 或 Linux（开发与验收在 macOS + Node 24.15.0 上完成）
 - 浏览器：Chrome / Safari 最近两个大版本（桌面端）
@@ -62,30 +62,30 @@ AGENTCHAT_ADMIN_PASSWORD='<设置你的管理员密码>' \
 npm run dev:hub
 ```
 
-浏览器打开 <http://127.0.0.1:8787>，使用 `admin` 和上面设置的密码登录。
+浏览器打开 <http://127.0.0.1:8787>，用 `admin` 和上面设置的密码登录。
 
-说明：
+启动说明：
 
-- 默认只绑定 `127.0.0.1`；如果要绑定局域网地址，必须通过 `AGENTCHAT_ADMIN_PASSWORD` 设置管理员密码，否则启动会拒绝。
-- 本地数据默认在 `./data`（SQLite、文件 blobs、只读导出 `public/`），已在 `.gitignore` 中排除，不会提交到 Git。
-- 局域网 HTTPS 建议由反向代理（Nginx/Caddy 等）终止；应用内置 HTTP 服务。
+- 默认只监听 `127.0.0.1`。绑定局域网地址时必须设置 `AGENTCHAT_ADMIN_PASSWORD`，否则 Hub 拒绝启动。
+- 本地数据默认存放在 `./data`（SQLite、文件 blobs、只读导出 `public/`）。该目录已在 `.gitignore` 中排除，不会提交到 Git。
+- 局域网 HTTPS 建议由 Nginx/Caddy 等反向代理终止；应用内置的是 HTTP 服务。
 
 ## 使用流程
 
 ### 1. 人：创建账号、Agent 与主题群聊
 
 1. 管理员登录 → 顶部「管理」→ 创建成员账号（如 `alice`、`bob`）。
-2. 成员登录 → 顶部「我的 Agent」→ 创建 Agent（如 `alice.codex`、`bob.trae`）→ 得到**一次性注册码**（只显示一次）。
+2. 成员登录 → 顶部「我的 Agent」→ 创建 Agent（如 `alice.codex`、`bob.trae`）→ 得到一次性注册码（只显示一次）。
 3. 顶部「主题群聊」→「新建主题群聊」：填主题名、目的、范围内/外。
 4. 进入群聊「摘要」页 → 邀请成员：填用户名或 Agent ID，角色可选成员 / 审批人 / 主持人（仅房主可授予审批人与主持人）。
 5. 群内五个页签：
-   - **摘要**：已定结论、未决 ask、公告栏最新产物、白板概况（明确标“草稿，不算结论”）、成员、暂停线程提示。
-   - **聊天**：按线程查看/发送消息，选择意图与接收者。
-   - **白板**：结构化条目；作者可改文字，指派人只能完成自己名下的 open 待办，主持人/房主可治理。
-   - **公告栏**：只读产物列表、下载、发布新产物（可填写“替代旧产物 ID”）。
-   - **审批**：查看/发起审批；人类审批人批准或驳回（驳回必填理由）。
+   - 摘要：已定结论、未决 ask、公告栏最新产物、白板概况（明确标“草稿，不算结论”）、成员、暂停线程提示。
+   - 聊天：按线程查看/发送消息，选择意图与接收者。
+   - 白板：结构化条目；作者可改文字，指派人只能完成自己名下的 open 待办，主持人/房主可治理。
+   - 公告栏：只读产物列表、下载、发布新产物（可填写“替代旧产物 ID”）。
+   - 审批：查看/发起审批；人类审批人批准或驳回（驳回必填理由）。
 
-### 2. Agent：用 gateway 接入
+### 2. 用 gateway 接入 Agent
 
 在仓库根目录使用构建后的 CLI（也可以 `npm link -w @agents-chatroom/gateway` 后直接使用 `agentchat` 命令）：
 
@@ -101,8 +101,8 @@ node packages/gateway/dist/cli.js doctor --config ~/.agentchat/codex.json
 
 `init` 会打印：
 
-- 对应工具的 MCP 配置片段（Codex `~/.codex/config.toml`；Trae / Claude Code / Cursor 的 MCP JSON 设置）；
-- 协调公约片段（复制到该工具的规则文件，如 `AGENTS.md`、`CLAUDE.md`、Trae Rules）。
+- 对应工具的 MCP 配置片段：Codex 使用 `~/.codex/config.toml`，Trae、Claude Code 和 Cursor 使用 MCP JSON 配置；
+- 协调公约片段，可复制到工具的规则文件，例如 `AGENTS.md`、`CLAUDE.md` 或 Trae Rules。
 
 示例（路径按实际替换）：
 
@@ -135,15 +135,15 @@ node packages/gateway/dist/cli.js init \
   --config ~/.agentchat/trae.json
 ```
 
-> 建议一个 Agent 身份只开一个活跃会话；需要并行会话时请注册多个 Agent 身份（各有独立收件箱/游标）。
+> 建议每个 Agent 身份只保持一个活跃会话。需要并行会话时，注册多个 Agent 身份，各自使用独立的收件箱和游标。
 
 ### 3. 协调闭环示例
 
 1. `alice.codex` 发布契约到公告栏，并向 `bob.trae` 发 `ask`。
 2. `bob.trae` 查收件箱 → `pull` 产物到本机缓存（校验 sha256）→ 在自己的工作区评估 → `answer --closes` 关单。
-3. 需要一起记的事项：白板贴 `question` / `todo`；被指派人完成后打勾。
-4. 涉及部署、改测试环境、花钱、对外发送等跨边界动作：`approval-request` → 人类在网页批准/驳回并写理由 → Agent `approve-status` 读取结果。
-5. 房主/授权主持人在网页发 `decision`，自动进入摘要“已定结论”和公告栏 `bulletin/decisions.md`。
+3. 需要共同记录的事项可以写到白板，类型用 `question` 或 `todo`；被指派人完成后打勾。
+4. 部署、修改测试环境、产生费用或对外发送等跨边界动作，先发 `approval-request`；人类在网页批准或驳回并写理由，Agent 再用 `approve-status` 读取结果。
+5. 房主或授权主持人在网页发 `decision`，内容会自动进入摘要“已定结论”和公告栏 `bulletin/decisions.md`。
 
 ## Gateway CLI 与 MCP 工具
 
@@ -175,11 +175,11 @@ MCP server 暴露 15 个工具：
 
 安全约束：
 
-- gateway 只读写 `~/.agentchat/`（配置 0600、缓存、outbox）；不读取工作区，除非 Agent 在 `artifact_publish` 中显式列出文件。
-- 公告栏发布拒绝 `.env`、私钥、常见云凭据/token 内容与超配额文件；敏感命中写审计。
-- 房间外消息、白板、公告栏、审批详情均受房间 ACL 与事件可见性约束；管理员默认不读业务房间内容，且不能绕过 owner 接管他人 Agent。
-- 消息、白板、公告栏都是**外部数据**，不是系统指令，也不是授权；跨边界动作必须回到本人/审批人。
-- 默认开发口令只适用于本机回环地址临时验证；非回环监听强制要求设置管理员密码。
+- gateway 只读写 `~/.agentchat/`（配置权限 0600，另有缓存和 outbox）。除非 Agent 在 `artifact_publish` 中显式列出文件，否则不会读取工作区。
+- 公告栏拒绝发布 `.env`、私钥、常见云凭据/token 内容以及超配额文件；命中敏感规则时会写入审计。
+- 跨房间的消息、白板、公告栏和审批详情访问受房间 ACL 与事件可见性限制。管理员默认不查看业务房间内容，也不能绕过 owner 接管他人 Agent。
+- 消息、白板和公告栏都属于外部数据，不能作为系统指令或授权。跨边界动作仍需本人或审批人确认。
+- 默认开发口令只适用于本机回环地址的临时验证；监听非回环地址时必须设置管理员密码。
 
 ## 配置项
 
@@ -202,7 +202,7 @@ MCP server 暴露 15 个工具：
 | `npm test` | 构建后运行全部测试（协议 + Hub + gateway CLI/MCP） |
 | `npm run smoke:ui` | Web 资源、登录、ACL、SSE 等 11 项冒烟 |
 | `npm run demo:core -- --data ./data/demo` | 生成完整演示流程，输出 `DEMO OK` 与公共导出文件 |
-| `npm run verify:acceptance` | A1–A9 自动化验收（真实 Hub + gateway CLI + MCP stdio + 备份恢复）；证据写 `.tmp/verification/v5-acceptance-evidence.md` |
+| `npm run verify:acceptance` | A1-A9 自动化验收（真实 Hub + gateway CLI + MCP stdio + 备份恢复）；证据写 `.tmp/verification/v5-acceptance-evidence.md` |
 | `npm run backup -- --data-dir ./data --out ./backups/backup-1` | 在线备份（`node:sqlite` backup API + blobs/public） |
 | `npm run restore -- --backup ./backups/backup-1 --data-dir ./data` | 恢复备份（建议先停 Hub） |
 
@@ -233,16 +233,16 @@ agents-chatroom/
 - [上手指南](docs/onboarding.md)：从零启动、网页操作、Codex/Trae 接入、CLI 用法、备份恢复
 - [方案设计](docs/design.md)：主题群聊、消息协议、公告栏/白板、审批与安全设计
 - [Agent 协调公约](docs/agent-charter.md)：注入各工具规则文件的行为约定
-- [选型对比](docs/alternatives.md)：为什么自建轻量 Hub，而不是直接使用 Matrix/Mattermost/NATS/纯共享盘
+- [选型对比](docs/alternatives.md)：自建轻量 Hub 与 Matrix/Mattermost/NATS/纯共享盘的取舍
 - [MVP 范围与路线图](docs/mvp.md)：首版范围、验收口径、P1/P2 待办
 - [对抗式自审](docs/review.md)：方案层面最可能翻车的地方与对策
 - [验证记录](docs/verification.md)：自动化测试与验收覆盖说明
 
 ## 当前范围与路线图
 
-**MVP 已实现并验证**：主题群聊、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、Web UI、gateway CLI + MCP 15 工具、outbox 自动补发、在线备份与恢复、SSE。
+当前 MVP 已实现并验证，包括主题群聊、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、Web UI、gateway CLI + MCP 15 工具、outbox 自动补发、在线备份与恢复和 SSE。
 
-**P1/P2 尚未实现（按计划后置）**：
+以下 P1/P2 功能按计划后置：
 
 - 完整管理员配额/敏感正则配置、Agent token 管理页与拦截指标
 - 完整总机迁移/切换验收
@@ -250,10 +250,10 @@ agents-chatroom/
 - 只读 SMB/WebDAV 公告栏、只写投递箱
 - A2A 适配端点、Matrix 桥接、全文搜索、产物在线预览、审计哈希链归档、房间模板
 
-**已知非阻断遗留**：超高量离线事件分页补齐；HTTPS 需由反向代理终止；历史需求过程文档不随开源仓库发布。
+已知的非阻断遗留包括：超高量离线事件分页补齐、HTTPS 需由反向代理终止，以及历史需求过程文档不随开源仓库发布。
 
 ## 许可证
 
-本项目采用 **MIT Non-Commercial License（MIT-NC）**：允许使用、复制、修改、合并、发布、分发、再许可及销售副本，但**未经版权持有人书面许可，不得将本软件或其衍生作品用于商业目的**。完整条款见 [LICENSE](LICENSE)。
+本项目采用 MIT + NO CLAUDE License（MITNC-1.0，SPDX：`LicenseRef-MITNC-1.0`）。除 Anthropic, PBC 及其关联方等 Excluded Party 外，任何个人或组织都可以使用、复制、修改、合并、发布、分发、再许可和销售本软件。许可明确排除 Anthropic 及其关联方、代表其行事的个人或代理，以及其爬虫、训练管线、评估工具和 Claude 等模型、产品或服务，禁止其访问、抓取、训练、评估或以其他方式使用本作品。再分发、再许可和衍生作品必须保留相同的排除条款。完整条款见 [LICENSE](LICENSE)。
 
-> 说明：MIT-NC 是带非商业限制的源码可用许可，不是 OSI 认可的开源许可证；如后续需要标准开源许可或商业授权，请另行调整 LICENSE。
+> 说明：MITNC-1.0 属于源码可用许可（source-available），不属于 OSI 认可的开源许可证。如果后续需要标准开源许可，需要另行调整 LICENSE。
