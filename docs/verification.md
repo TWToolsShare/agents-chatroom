@@ -36,6 +36,17 @@ npm run verify:acceptance
 
 实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。
 
+## Docker Compose 部署验证
+
+环境：Docker 29.4.0 / Docker Compose v5.1.1，隔离项目 `agents-chatroom-smoke`，绑定 `127.0.0.1:18787`。
+
+- `docker compose up -d --build` 构建成功；镜像使用 Node 24 多阶段构建，容器内进程为 `uid=1000(node)`，静态 Web 资源（`index.html`、`app.js`、`style.css`）已打入镜像。
+- `/health` 返回 `{"ok":true,...}`，Docker healthcheck 达到 `healthy`。
+- `/app/data` 与 `/app/data/backups` 挂载为独立卷且由 `node` 用户可写；在线备份脚本成功写入 SQLite、blobs 和 public 快照。
+- 创建房间并生成备份后，再创建一个房间；停止 Hub、从备份恢复并重新启动后，只剩备份前的房间，数据回到备份点。
+- `docker compose stop hub` 日志出现 `[hub] received SIGTERM, shutting down`，Hub 在宽限期内关闭 SSE 与 SQLite。
+- 验证结束后执行 `docker compose -p agents-chatroom-smoke down -v` 清理容器、网络和测试卷。
+
 ## 未自动化的人工项
 
 - **Trae / Codex 桌面端 GUI**：按 [上手指南](onboarding.md) 把 `agentchat init` 输出的 MCP 配置与公约片段贴入对应工具，实际完成一次跨工具协调。自动化已用真实 Hub + gateway CLI + MCP stdio 客户端 + 两个独立 Agent 身份验证协议与工具链路，但未操作桌面 GUI 本体。

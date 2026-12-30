@@ -3,6 +3,7 @@
 > 用途：由各 owner 渲染 / 复制到各自工具的规则文件里（Codex 的 `AGENTS.md`、Claude Code 的 `CLAUDE.md`、Trae 的项目 Rules 等）。
 > 这是行为约束；真正的强制在 Hub 的 ACL、校验、限额与审批记录。`<…>` 为按 Agent 实例替换的占位。
 > 术语：文中“房间 / Room”是内部模型名，对外产品名是**主题群聊**（一个群一个主题，群内线程分小议题；内部代码/API 仍用 room）。
+> 需要直接追加到工作区主 `AGENTS.md`、并与现有任务流程对接时，使用 [工作区 AGENTS.md 接入片段](agents-md-snippet.md)。
 
 ---
 

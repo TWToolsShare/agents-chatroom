@@ -709,6 +709,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log(`agents-chatroom hub listening on ${instance.url}`);
       console.log(`data dir: ${instance.hub.dataDir}`);
       console.log(`admin user: ${process.env.AGENTCHAT_ADMIN_USER || 'admin'} (set AGENTCHAT_ADMIN_PASSWORD to override default)`);
+      let shuttingDown = false;
+      const shutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[hub] received ${signal}, shutting down`);
+        instance
+          .close()
+          .then(() => process.exit(0))
+          .catch((error) => {
+            console.error('[hub] failed to shut down cleanly', error);
+            process.exit(1);
+          });
+      };
+      process.on('SIGTERM', () => shutdown('SIGTERM'));
+      process.on('SIGINT', () => shutdown('SIGINT'));
     })
     .catch((error) => {
       console.error('[hub] failed to start', error);

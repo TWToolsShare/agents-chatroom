@@ -8,6 +8,7 @@
 | [上手指南](onboarding.md) | 从零启动总机、网页操作、Codex/Trae 接入、CLI 命令、审批/白板/公告栏流程、备份恢复 |
 | [方案设计](design.md) | 主题群聊、消息协议、公共区（公告栏 + 白板）、审批与安全、部署存储 |
 | [Agent 协调公约](agent-charter.md) | 注入各工具规则文件的行为约定（AGENTS.md / CLAUDE.md / Trae Rules） |
+| [工作区 AGENTS.md 接入片段](agents-md-snippet.md) | 可直接追加到项目主 `AGENTS.md` 的跨 Agent 协调提示词，不替换原有工作流 |
 | [MVP 范围与路线图](mvp.md) | 首版必做范围、验收清单 A1–A9、非功能指标、P1/P2 待办 |
 | [选型对比](alternatives.md) | 为什么自建轻量 Hub，而不是 Matrix / Mattermost / NATS / 纯共享盘 / 多 Agent 框架 |
 | [对抗式自审](review.md) | 方案层面最可能翻车的地方与补丁（权限、防互刷、公共区、Prompt Injection 等） |

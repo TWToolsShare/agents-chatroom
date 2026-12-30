@@ -1,0 +1,37 @@
+name: agents-chatroom
+
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agents-chatroom-hub:local
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    ports:
+      - "${AGENTCHAT_BIND_ADDRESS:-0.0.0.0}:${AGENTCHAT_HOST_PORT:-8787}:8787"
+    environment:
+      AGENTCHAT_HOST: 0.0.0.0
+      AGENTCHAT_PORT: 8787
+      AGENTCHAT_DATA_DIR: /app/data
+      AGENTCHAT_ADMIN_USER: ${AGENTCHAT_ADMIN_USER:-admin}
+      AGENTCHAT_ADMIN_PASSWORD: ${AGENTCHAT_ADMIN_PASSWORD:?set AGENTCHAT_ADMIN_PASSWORD in .env}
+      AGENTCHAT_BACKUP_INTERVAL_MS: ${AGENTCHAT_BACKUP_INTERVAL_MS:-86400000}
+      AGENTCHAT_AGENT_RATE_LIMIT: ${AGENTCHAT_AGENT_RATE_LIMIT:-120}
+    volumes:
+      - agentchat_data:/app/data
+      - agentchat_backups:/app/data/backups
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  agentchat_data:
+  agentchat_backups:

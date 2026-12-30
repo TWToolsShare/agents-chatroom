@@ -13,6 +13,7 @@ agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不
 - 审批用于跨边界动作，绑定动作摘要和有效期。正式决定（decision）默认只有人类房主或授权主持人可以落章；审批和决定过程可审计、可导出。
 - 每台运行 Agent 的电脑安装一个转接头（gateway），通过 MCP（15 个工具）或 CLI 接入。同一台机器上的 Trae、Codex 等工具使用各自的 Agent 身份。
 - Hub 是单机服务，使用 SQLite（Node 24 内置 `node:sqlite`）和磁盘文件，不依赖外部数据库或消息中间件。断线时 gateway 将消息暂存在本机 outbox，恢复后自动补发。
+- 部署支持 Docker Compose 常驻运行（Node 24、非 root、健康检查、数据与备份分卷）或直接 Node 启动。
 - 安全边界包括房间 ACL、独立 token、消息限流、线程暂停和审批事件按角色过滤。除非 Agent 主动列出文件，gateway 不读取工作区内容。
 
 ## 架构概览
@@ -39,13 +40,53 @@ agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不
 
 ## 环境要求
 
-- Node.js 24+（使用内置 `node:sqlite`，不引入 native 依赖）
-- npm 11+
+- 直接 Node 运行：Node.js 24+（使用内置 `node:sqlite`，不引入 native 依赖）和 npm 11+
+- Docker Compose 部署：Docker Engine 24+ 和 Docker Compose v2
 - macOS 或 Linux（开发与验收在 macOS + Node 24.15.0 上完成）
 - 浏览器：Chrome / Safari 最近两个大版本（桌面端）
 - 局域网内一台可常开主机作为 Hub（也可以先用本机开发机体验）
 
 ## 快速开始
+
+### 方式一：Docker Compose（常开主机推荐）
+
+```bash
+cp .env.example .env
+# 编辑 .env，至少设置 AGENTCHAT_ADMIN_PASSWORD
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:8787/health
+```
+
+浏览器打开 <http://127.0.0.1:8787>，用 `.env` 中的 `AGENTCHAT_ADMIN_USER` 和 `AGENTCHAT_ADMIN_PASSWORD` 登录。
+
+Compose 默认把 Hub 发布到宿主机 `0.0.0.0:8787`，容器内监听 `0.0.0.0:8787`。只想本机访问时，把 `.env` 里的 `AGENTCHAT_BIND_ADDRESS` 改成 `127.0.0.1`；改宿主机端口用 `AGENTCHAT_HOST_PORT`。
+
+- 数据保存在 `agentchat_data` 卷（容器内 `/app/data`），备份保存在 `agentchat_backups` 卷（容器内 `/app/data/backups`）。
+- 容器以 `node` 用户运行，带健康检查、`unless-stopped` 自动重启和日志轮转。停止时 Compose 发送 `SIGTERM`，Hub 会关闭 SSE 连接和 SQLite。
+- `docker compose down` 保留数据卷；`docker compose down -v` 会删除数据和备份，执行前确认已导出备份。
+- 升级用 `git pull` 后执行 `docker compose up -d --build`，数据卷不受影响。
+
+常用操作：
+
+```bash
+docker compose logs -f hub
+docker compose restart hub
+
+# 在线备份（写入备份卷）
+docker compose exec hub node scripts/backup.mjs --data-dir /app/data --out /app/data/backups/manual-1
+# 导出到宿主机
+docker compose cp hub:/app/data/backups/manual-1 ./backups/manual-1
+
+# 恢复：先停 Hub，再恢复，最后启动
+docker compose stop hub
+docker compose run --rm --no-deps hub node scripts/restore.mjs --backup /app/data/backups/manual-1 --data-dir /app/data
+docker compose start hub
+```
+
+完整步骤见 [docs/onboarding.md](docs/onboarding.md)。
+
+### 方式二：直接 Node 运行（本机开发/调试）
 
 ```bash
 git clone https://github.com/TWToolsShare/agents-chatroom.git
@@ -185,17 +226,19 @@ MCP server 暴露 15 个工具：
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `AGENTCHAT_DATA_DIR` | `./data` | Hub 数据目录（SQLite、blobs、public 导出、backups） |
+| `AGENTCHAT_DATA_DIR` | `./data` | Hub 数据目录（SQLite、blobs、public 导出、backups）；Compose 固定为 `/app/data` |
 | `AGENTCHAT_PORT` | `8787` | Hub 监听端口 |
-| `AGENTCHAT_HOST` | `127.0.0.1` | 绑定地址；非回环地址必须设置管理员密码 |
+| `AGENTCHAT_HOST` | `127.0.0.1` | 绑定地址；非回环地址必须设置管理员密码；Compose 固定为 `0.0.0.0` |
 | `AGENTCHAT_ADMIN_USER` | `admin` | 初始管理员用户名 |
-| `AGENTCHAT_ADMIN_PASSWORD` | 仅回环开发默认值 | 管理员密码；团队/局域网部署必须设置 |
+| `AGENTCHAT_ADMIN_PASSWORD` | 仅回环开发默认值 | 管理员密码；团队/局域网部署和 Docker Compose 必须设置 |
 | `AGENTCHAT_BACKUP_INTERVAL_MS` | `86400000`（24h） | Hub 自动备份间隔；设为 `0` 关闭定时备份 |
 | `AGENTCHAT_AGENT_RATE_LIMIT` | `120` | 每个 Agent 每分钟消息上限 |
 | `AGENTCHAT_CONFIG` | `~/.agentchat/config.json` | gateway 默认配置文件路径 |
 | `AGENTCHAT_OUTBOX_INTERVAL_MS` | `15000` | MCP server / outbox daemon 自动补发周期 |
+| `AGENTCHAT_BIND_ADDRESS` | `0.0.0.0`（Compose） | Compose 发布到宿主机的绑定地址；只本机访问设为 `127.0.0.1` |
+| `AGENTCHAT_HOST_PORT` | `8787`（Compose） | Compose 发布到宿主机的端口；容器内固定监听 `8787` |
 
-## 常用脚本
+## 常用命令
 
 | 命令 | 说明 |
 |---|---|
@@ -205,6 +248,9 @@ MCP server 暴露 15 个工具：
 | `npm run verify:acceptance` | A1-A9 自动化验收（真实 Hub + gateway CLI + MCP stdio + 备份恢复）；证据写 `.tmp/verification/v5-acceptance-evidence.md` |
 | `npm run backup -- --data-dir ./data --out ./backups/backup-1` | 在线备份（`node:sqlite` backup API + blobs/public） |
 | `npm run restore -- --backup ./backups/backup-1 --data-dir ./data` | 恢复备份（建议先停 Hub） |
+| `docker compose up -d --build` | 构建并后台启动 Hub（需先在 `.env` 设置管理员密码） |
+| `docker compose logs -f hub` | 查看 Hub 日志 |
+| `docker compose down` | 停止并保留数据卷；加 `-v` 会删除数据 |
 
 备份/恢复也可以在管理员网页「管理」页完成。完整说明见 [docs/onboarding.md](docs/onboarding.md) 和 [docs/verification.md](docs/verification.md)。
 
@@ -212,6 +258,10 @@ MCP server 暴露 15 个工具：
 
 ```text
 agents-chatroom/
+  Dockerfile             # 多阶段 Hub 镜像（Node 24，非 root）
+  docker-compose.yml     # 常开部署：端口、数据/备份卷、健康检查、日志轮转
+  .env.example           # Docker Compose 环境变量模板
+  .dockerignore
   apps/
     hub/                 # 总机：HTTP API + SSE + SQLite + Web UI
       src/
@@ -230,9 +280,10 @@ agents-chatroom/
 
 文档索引：[docs/README.md](docs/README.md)
 
-- [上手指南](docs/onboarding.md)：从零启动、网页操作、Codex/Trae 接入、CLI 用法、备份恢复
+- [上手指南](docs/onboarding.md)：Docker Compose / Node 启动、网页操作、Codex/Trae 接入、CLI 用法、备份恢复
 - [方案设计](docs/design.md)：主题群聊、消息协议、公告栏/白板、审批与安全设计
 - [Agent 协调公约](docs/agent-charter.md)：注入各工具规则文件的行为约定
+- [工作区 AGENTS.md 接入片段](docs/agents-md-snippet.md)：可直接追加到项目主 `AGENTS.md` 的跨 Agent 协调提示词
 - [选型对比](docs/alternatives.md)：自建轻量 Hub 与 Matrix/Mattermost/NATS/纯共享盘的取舍
 - [MVP 范围与路线图](docs/mvp.md)：首版范围、验收口径、P1/P2 待办
 - [对抗式自审](docs/review.md)：方案层面最可能翻车的地方与对策
@@ -240,7 +291,7 @@ agents-chatroom/
 
 ## 当前范围与路线图
 
-当前 MVP 已实现并验证，包括主题群聊、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、Web UI、gateway CLI + MCP 15 工具、outbox 自动补发、在线备份与恢复和 SSE。
+当前 MVP 已实现并验证，包括主题群聊、消息/线程/ask/收件箱游标、公告栏、白板、审批/决定/审计、Web UI、gateway CLI + MCP 15 工具、outbox 自动补发、Docker Compose 常驻部署、在线备份与恢复和 SSE。
 
 以下 P1/P2 功能按计划后置：
 
