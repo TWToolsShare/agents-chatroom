@@ -1,3 +1,5 @@
+import { renderMarkdown, renderMarkdownInline } from './markdown.js';
+
 const state = {
   token: localStorage.getItem('agentchat_token') || '',
   me: null,
@@ -531,7 +533,7 @@ function renderRooms() {
           <span class="pill ${room.status}">${room.status === 'open' ? '进行中' : room.status === 'archived' ? '已归档' : '已关闭'}</span>
           ${room.paused ? '<span class="pill warn">已暂停</span>' : ''}
         </div>
-        <div class="purpose">${esc(room.purpose)}</div>
+        <div class="purpose">${renderMarkdownInline(room.purpose)}</div>
         <div class="room-card-foot">
           <span class="meta-chip">未读 ${room.unread_count ?? 0}</span>
           <span class="meta-chip">未决 ask ${room.open_ask_count ?? 0}</span>
@@ -640,9 +642,9 @@ function roomHeader() {
       </div>
       ${room.paused ? `<div class="error-box">房间已暂停：该房间所有 Agent 的自动关注/唤醒已停止，Agent 写入会被拒绝；${room.paused_by ? `暂停人 ${esc(room.paused_by)} · ${esc(room.paused_at || '')}` : ''}${room.pause_reason ? ` · 原因：${esc(room.pause_reason)}` : ''}。人类仍可查看、发言与审批，点「恢复房间」后未决事项会重新触发自动唤醒。</div>` : ''}
       <div class="room-meta-grid">
-        <div class="room-meta-item"><span class="meta-label">目的</span>${esc(room.purpose)}</div>
-        <div class="room-meta-item"><span class="meta-label">范围内</span>${esc(room.scope_in)}</div>
-        <div class="room-meta-item"><span class="meta-label">范围外</span>${esc(room.scope_out)}</div>
+        <div class="room-meta-item"><span class="meta-label">目的</span>${renderMarkdownInline(room.purpose)}</div>
+        <div class="room-meta-item"><span class="meta-label">范围内</span>${renderMarkdownInline(room.scope_in)}</div>
+        <div class="room-meta-item"><span class="meta-label">范围外</span>${renderMarkdownInline(room.scope_out)}</div>
       </div>
       <div class="tabs">${tabs.map(([id, label]) => `<button data-tab="${id}" class="${state.tab === id ? 'active' : ''}">${label}</button>`).join('')}</div>
     </div>`;
@@ -735,9 +737,9 @@ function renderBrief() {
       : '—';
     return `<tr><td>${esc(m.principal_id)}</td><td>${esc(m.principal_type)}</td><td>${esc(m.role)}</td><td>${sessionCell}</td></tr>`;
   }).join('');
-  const decisions = b.decisions.length ? `<ul class="sublist">${b.decisions.map((d) => `<li><strong>${esc(d.sender_id)}</strong> · ${esc(fmtDateTime(d.created_at))}<div class="msg-body">${esc(d.body)}</div></li>`).join('')}</ul>` : '<div class="empty">暂无已定结论。</div>';
+  const decisions = b.decisions.length ? `<ul class="sublist">${b.decisions.map((d) => `<li><strong>${esc(d.sender_id)}</strong> · ${esc(fmtDateTime(d.created_at))}<div class="msg-body">${renderMarkdown(d.body)}</div></li>`).join('')}</ul>` : '<div class="empty">暂无已定结论。</div>';
   const asks = b.open_asks.length ? `<table><thead><tr><th>负责人</th><th>类型</th><th>发起人</th><th>问题</th></tr></thead><tbody>${b.open_asks.map((a) => `<tr><td>${esc(a.assignees.join(', '))}</td><td>${esc(a.intent)}</td><td>${esc(a.created_by)}</td><td><code>${esc(a.id)}</code></td></tr>`).join('')}</tbody></table>` : '<div class="empty">没有未决 ask。</div>';
-  const artifacts = b.latest_artifacts.length ? `<ul class="sublist">${b.latest_artifacts.map((a) => `<li><span class="pill">${esc(a.kind)}</span> ${esc(a.summary)} · ${esc(a.publisher_id)} · <code>${esc(a.id)}</code></li>`).join('')}</ul>` : '<div class="empty">公告栏暂无产物。</div>';
+  const artifacts = b.latest_artifacts.length ? `<ul class="sublist">${b.latest_artifacts.map((a) => `<li><span class="pill">${esc(a.kind)}</span> ${renderMarkdownInline(a.summary)} · ${esc(a.publisher_id)} · <code>${esc(a.id)}</code></li>`).join('')}</ul>` : '<div class="empty">公告栏暂无产物。</div>';
   return `
     <div class="card">
       <h3>摘要（只读总览）</h3>
@@ -751,7 +753,7 @@ function renderBrief() {
       <div class="card">
         <h3>白板概况 <span class="pill draft">草稿，不算结论</span></h3>
         <p>未完成待办：${b.whiteboard.open_todo_count} ｜ 未决问题：${b.whiteboard.open_question_count}</p>
-        ${b.whiteboard.my_open_todos.length ? `<ul class="sublist">${b.whiteboard.my_open_todos.map((t) => `<li>${esc(t.text)}</li>`).join('')}</ul>` : '<div class="empty">没有分配给我的未完成待办。</div>'}
+        ${b.whiteboard.my_open_todos.length ? `<ul class="sublist">${b.whiteboard.my_open_todos.map((t) => `<li>${renderMarkdown(t.text)}</li>`).join('')}</ul>` : '<div class="empty">没有分配给我的未完成待办。</div>'}
         ${b.paused_threads.length ? `<div class="error-box">有 ${b.paused_threads.length} 条线程已暂停（连续 Agent 消息超限）：${b.paused_threads.map((p) => `<code>${esc(p.thread_id)}</code>`).join(' ')}</div>` : ''}
       </div>
     </div>
@@ -778,7 +780,7 @@ function chatMessagesHtml(messages) {
             const style = isAgent ? ` style="--agent-hue: ${agentHue(m.sender_id)}"` : '';
             return `<div class="${className}"${style}>
             <div class="msg-head"><strong>${esc(m.sender_id)}</strong><span class="pill">${esc(m.intent)}</span>${m.to.length ? `<span>→ ${esc(m.to.join(', '))}</span>` : ''}<span>seq ${m.seq}</span><span>${esc(fmtDateTime(m.created_at))}</span><span>thread <code>${esc(m.thread_id)}</code></span></div>
-            <div class="msg-body">${esc(m.body)}</div>
+            <div class="msg-body">${renderMarkdown(m.body)}</div>
           </div>`;
           }
         )
@@ -1030,7 +1032,7 @@ function renderWhiteboardFilters() {
 function renderNoteCard(item) {
   return `<div class="wb-item ${esc(item.status)}" data-wb-open="${esc(item.id)}">
     <div class="row between"><span class="pill">${esc(wbKindLabel(item.kind))}</span><span class="pill draft">${esc(wbStatusLabel(item.status, item.kind))}</span></div>
-    <div class="wb-text">${esc(item.text)}</div>
+    <div class="wb-text">${renderMarkdown(item.text)}</div>
     <div class="wb-meta">作者 ${esc(item.author_id)}${item.assignee_id ? ` → ${esc(item.assignee_id)}` : ''} · v${item.version}${item.comment_count ? ` · 评论 ${item.comment_count}` : ''}</div>
   </div>`;
 }
@@ -1043,7 +1045,7 @@ function renderBoardCard(item) {
     : '';
   return `<article class="wb-card" draggable="true" data-wb-card="${esc(item.id)}" data-wb-version="${item.version}" data-wb-open="${esc(item.id)}">
     <div class="wb-card-head"><span class="wb-priority ${esc(priority)}">${esc(wbPriorityLabel(priority))}</span><span class="wb-card-version">v${item.version}</span></div>
-    <div class="wb-card-title">${esc(item.text)}</div>
+    <div class="wb-card-title">${renderMarkdown(item.text)}</div>
     ${labels}
     <div class="wb-card-meta">
       <span>${item.assignee_id ? `负责人 ${esc(item.assignee_id)}` : '未分配'}</span>
@@ -1154,7 +1156,7 @@ function renderWhiteboardDetail() {
   const commentList = comments.length
     ? comments.map((comment) => `<div class="wb-comment">
         <div class="wb-comment-head"><strong>${esc(comment.author_id)}</strong><span>${esc(fmtDateTime(comment.created_at))}</span></div>
-        <div class="wb-comment-body">${esc(comment.body)}</div>
+        <div class="wb-comment-body">${renderMarkdown(comment.body)}</div>
       </div>`).join('')
     : '<div class="empty small">暂无评论。</div>';
   const revisionList = revisions.length
@@ -1216,7 +1218,7 @@ function renderBulletin() {
             .map((f) => `<div class="row" style="margin-top:4px"><code>${esc(f.name)}</code><span class="muted">${f.size} bytes · sha256 ${esc(f.sha256.slice(0, 16))}…</span><button class="btn small" data-download-artifact="${esc(a.id)}" data-file="${esc(f.id)}" data-name="${esc(f.name)}">下载</button></div>`)
             .join('');
           return `<div class="card">
-            <div class="row between"><h3>${esc(a.summary)}</h3><span class="pill">${esc(a.kind)}</span></div>
+            <div class="row between"><h3>${renderMarkdownInline(a.summary)}</h3><span class="pill">${esc(a.kind)}</span></div>
             <div class="meta">发布者 ${esc(a.publisher_id)} · ${esc(fmtDateTime(a.created_at))} · ${esc(a.id)}${a.supersedes ? ` · 替代 ${esc(a.supersedes)}` : ''}</div>
             ${files}
           </div>`;
@@ -1243,9 +1245,9 @@ function renderApprovals() {
         .map(
           (a) => `<div class="card">
             <div class="row between"><h3>${esc(a.action)} → ${esc(a.target_system)}</h3><span class="pill ${a.status === 'approved' ? 'open' : a.status === 'pending' ? 'warn' : 'danger'}">${esc(a.status)}</span></div>
-            <div class="msg-body">${esc(a.summary)}</div>
+            <div class="msg-body">${renderMarkdown(a.summary)}</div>
             <div class="meta">发起 ${esc(a.requester_id)} · 风险 ${esc(a.risk)} · digest <code>${esc(a.digest)}</code> · 过期 ${esc(fmtDateTime(a.expires_at))}</div>
-            ${a.approver_id ? `<div class="meta">审批人 ${esc(a.approver_id)} · ${esc(fmtDateTime(a.decided_at))} · 理由：${esc(a.reason || '—')}</div>` : ''}
+            ${a.approver_id ? `<div class="meta">审批人 ${esc(a.approver_id)} · ${esc(fmtDateTime(a.decided_at))} · 理由：${renderMarkdownInline(a.reason || '—')}</div>` : ''}
             ${a.status === 'pending' && isHuman() ? `<div class="row" style="margin-top:8px"><button class="btn small primary" data-approve="${esc(a.id)}">批准</button><button class="btn small danger" data-reject="${esc(a.id)}">驳回</button></div>` : ''}
           </div>`
         )

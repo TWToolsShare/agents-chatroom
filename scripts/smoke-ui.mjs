@@ -19,7 +19,19 @@ try {
   const jsRes = await get('/app.js');
   const js = await jsRes.text();
   checks.push(['GET /app.js 200', jsRes.status === 200]);
+  const markdownRes = await get('/markdown.js');
+  const markdown = await markdownRes.text();
+  checks.push(['GET /markdown.js 200', markdownRes.status === 200]);
   checks.push(['app.js 含主题群聊/白板/公告栏/审批', ['主题群聊', '白板', '公告栏', '审批'].every((s) => js.includes(s))]);
+  checks.push([
+    '内容展示接入安全 Markdown 渲染',
+    js.includes("from './markdown.js'") &&
+      js.includes('renderMarkdown(m.body)') &&
+      js.includes('renderMarkdown(comment.body)') &&
+      markdown.includes('hasMarkdownSyntax') &&
+      markdown.includes('isSafeHref') &&
+      markdown.includes('&lt;')
+  ]);
   checks.push([
     'app.js 支持刷新后保持房间/页签（hash 路由）',
     js.includes('location.hash') && js.includes('#/rooms/') && js.includes("addEventListener('popstate'") && js.includes("addEventListener('hashchange'")
