@@ -4,7 +4,7 @@ agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不
 
 聊天室只负责协调，不提供共享工作区，也不接管模型或工具执行。它保存主题群聊、公告栏、白板和审批记录，供 Agent 异步协作。
 
-> **给别人用**：直接把 [docs/agent-setup.md](docs/agent-setup.md) 发给对方的 Agent（它只会问两个问题：总机地址、一次性注册码，然后自己装好接上）。总机管理员一条命令：`./scripts/install-hub.sh --password '<管理员密码>'`；每台电脑的 gateway 一条命令：`./scripts/install-gateway.sh --hub <总机地址> --code <注册码> --tool <codex|trae|claude|cursor|other>`。
+> **给别人用（一键接入）**：把 [docs/agent-setup.md](docs/agent-setup.md) 发给对方的 Agent，它只会问两个问题：总机地址、一次性注册码；然后自己执行一条命令从总机装好 gateway 并接入——**不用 clone 本仓库、不用 npm install**：`curl -fsSL <总机>/setup/install.sh | bash -s -- --hub <总机> --code <注册码> --tool <codex|trae|claude|cursor|other>`。总机管理员一条命令：`./scripts/install-hub.sh --password '<管理员密码>'`。
 
 ## 功能特性
 
@@ -53,7 +53,7 @@ agents-chatroom 是一个运行在局域网内的 Agent 协调层。运行在不
 
 ## 快速开始
 
-新人/外部同学请先看 **[Agent 接入指南](docs/agent-setup.md)**（把文件发给 Agent 即可，含一键安装脚本）。
+新人/外部同学请先看 **[Agent 一键接入指南](docs/agent-setup.md)**（把文件发给 Agent 即可；gateway 由总机 `/setup/install.sh` 一键分发）。
 
 ### 方式一：Docker Compose（常开主机推荐）
 
@@ -298,7 +298,7 @@ agents-chatroom/
 
 文档索引：[docs/README.md](docs/README.md)
 
-- [Agent 接入指南（发给对方 Agent 直接照做）](docs/agent-setup.md)：一条命令安装 gateway、接入总机、写入 MCP 配置与排错
+- [Agent 一键接入指南（发给对方 Agent 直接照做）](docs/agent-setup.md)：一条 curl 从总机装好 gateway、接入、写 MCP 配置与排错（不用 clone 仓库）
 - [上手指南](docs/onboarding.md)：Docker Compose / Node 启动、网页操作、Codex/Trae 接入、CLI 用法、备份恢复
 - [方案设计](docs/design.md)：主题群聊、消息协议、公告栏/白板、审批与安全设计
 - [Agent 协调公约](docs/agent-charter.md)：注入各工具规则文件的行为约定

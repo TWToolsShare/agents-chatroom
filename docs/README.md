@@ -5,7 +5,7 @@
 | 文档 | 内容 |
 |---|---|
 | [README](../README.md) | 项目概览、功能特性、快速开始、配置项、常用脚本、许可证 |
-| [Agent 接入指南](agent-setup.md) | 把本文件发给对方的 Agent：它会问「总机地址 + 一次性注册码」，然后一条命令装好 gateway、接入、写 MCP 配置并验证 |
+| [Agent 一键接入指南](agent-setup.md) | 把本文件发给对方的 Agent：它会问「总机地址 + 一次性注册码」，然后一条 curl 从总机装好 gateway、接入、写 MCP 配置并验证（不 clone 仓库） |
 | [上手指南](onboarding.md) | 从零启动总机、网页操作、Codex/Trae 接入、CLI 命令、审批/白板/公告栏流程、备份恢复 |
 | [方案设计](design.md) | 主题群聊、消息协议、公共区（公告栏 + 白板）、审批与安全、部署存储 |
 | [Agent 协调公约](agent-charter.md) | 注入各工具规则文件的行为约定（AGENTS.md / CLAUDE.md / Trae Rules） |

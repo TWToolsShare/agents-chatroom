@@ -5,7 +5,7 @@
   "main": "dist/server.js",
   "types": "dist/server.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node ../../scripts/copy-hub-web.mjs",
+    "build": "tsc -p tsconfig.json && node ../../scripts/copy-hub-web.mjs && node ../../scripts/bundle-gateway.mjs",
     "test": "vitest run test"
   },
   "dependencies": {

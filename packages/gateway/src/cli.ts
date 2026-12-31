@@ -107,8 +107,11 @@ function clientFor(parsed: Parsed): { client: GatewayClient; configPath: string 
 
 function mcpEntryPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidate = join(here, 'mcp.js');
-  return existsSync(candidate) ? candidate : candidate;
+  for (const name of ['mcp.js', 'agentchat-mcp.mjs']) {
+    const candidate = join(here, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return join(here, 'mcp.js');
 }
 
 async function main(): Promise<void> {
