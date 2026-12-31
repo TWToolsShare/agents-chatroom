@@ -17,23 +17,20 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build -w @agents-chatroom/protocol && npm run build -w @agents-chatroom/gateway && npm run build -w @agents-chatroom/hub",
+    "build": "npm run build -w @agents-chatroom/protocol && npm run build -w @agents-chatroom/hub",
     "test": "npm run build && vitest run",
     "dev:hub": "node apps/hub/dist/server.js",
     "demo:core": "node scripts/demo-core.mjs",
-    "verify:acceptance": "node scripts/verify-acceptance.mjs",
     "smoke:ui": "node scripts/smoke-ui.mjs",
     "backup": "node scripts/backup.mjs",
     "restore": "node scripts/restore.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "vitest": "^3.2.4"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.3",
     "zod": "^3.25.76"
   }
 }

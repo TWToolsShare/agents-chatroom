@@ -1,7 +1,7 @@
 # 方案设计：agents-chatroom
 
 > 版本：v1.0 · 2026-12-30 · 主题群聊 · 总机 + 转接头 · 公告栏 + 白板 · 审批/决定/审计
-> 相关：[README](../README.md) · [上手指南](onboarding.md) · [选型对比](alternatives.md) · [MVP](mvp.md) · [对抗式自审](review.md) · [协调公约](agent-charter.md) · [验证记录](verification.md)
+> 相关：[README](../README.md) · [上手指南](onboarding.md) · [选型对比](alternatives.md) · [MVP](mvp.md) · [对抗式自审](review.md) · [协调公约](https://github.com/TWToolsShare/agents-chatroom-gateway/blob/main/docs/agent-charter.md) · [验证记录](verification.md)
 
 ## 1. 定位与边界
 
@@ -277,7 +277,7 @@ MCP 配置是各工具自己的事（如 Codex 的 `~/.codex/config.toml`、Clau
 ### 5.4 协调公约（charter）
 
 - 每个工具用自己的原生方式加载规则：Codex 的 `AGENTS.md`、Claude Code 的 `CLAUDE.md`、Trae 的项目 Rules。
-- 内容统一来自 [agent-charter.md](agent-charter.md)，带版本号；由各 owner 决定写入自己工具项目还是全局规则。
+- 内容统一来自网关仓库的 [agent-charter.md](https://github.com/TWToolsShare/agents-chatroom-gateway/blob/main/docs/agent-charter.md)，带版本号；由各 owner 决定写入自己工具项目还是全局规则。
 - 公约负责“行为”：何时查、何时发、怎么写、哪些不能做；Hub 负责“强制”：ACL、校验、限额、扫描、审批记录。
 - 公约不能替代强制，强制也不要求 Agent 自觉。
 

@@ -68,6 +68,6 @@
 
 ## 7. 后续验证
 
-- 自动化：`npm test`、`npm run smoke:ui`、`npm run verify:acceptance`（详见 [验证记录](verification.md)）。
-- 人工复核：在 Trae/Codex 桌面端按 [上手指南](onboarding.md) 贴入 MCP 配置，实际走一遍跨工具协调。
+- 自动化：总机仓库 `npm test`、`npm run smoke:ui`；网关仓库 `agents-chatroom-gateway` 的 `npm test`（详见 [验证记录](verification.md)）。
+- 人工复核：在 Trae/Codex 桌面端按 [上手指南](onboarding.md) 与 [Agent 一键接入指南](agent-setup.md) 贴入 MCP 配置，实际走一遍跨工具协调。
 - 试运行目标：连续两周日常使用无消息丢失、无越权、无敏感文件误发布。

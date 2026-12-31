@@ -5,17 +5,14 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY apps/hub/package.json apps/hub/package.json
 COPY packages/protocol/package.json packages/protocol/package.json
-COPY packages/gateway/package.json packages/gateway/package.json
 RUN npm ci
 
 COPY tsconfig.base.json ./
 COPY apps/hub/tsconfig.json apps/hub/tsconfig.json
 COPY packages/protocol/tsconfig.json packages/protocol/tsconfig.json
-COPY packages/gateway/tsconfig.json packages/gateway/tsconfig.json
 COPY apps/hub/src apps/hub/src
 COPY apps/hub/web apps/hub/web
 COPY packages/protocol/src packages/protocol/src
-COPY packages/gateway/src packages/gateway/src
 COPY scripts scripts
 RUN npm run build && npm prune --omit=dev
 
@@ -34,8 +31,6 @@ COPY --from=build /app/apps/hub/package.json ./apps/hub/package.json
 COPY --from=build /app/apps/hub/dist ./apps/hub/dist
 COPY --from=build /app/packages/protocol/package.json ./packages/protocol/package.json
 COPY --from=build /app/packages/protocol/dist ./packages/protocol/dist
-COPY --from=build /app/packages/gateway/package.json ./packages/gateway/package.json
-COPY --from=build /app/packages/gateway/dist ./packages/gateway/dist
 COPY --from=build /app/scripts ./scripts
 COPY LICENSE ./LICENSE
 

@@ -1,6 +1,7 @@
 # 验证记录
 
-> 日期：2026-12-30 ｜ 平台：macOS / Node v24.15.0 / npm 11.12.1
+> 日期：2026-12-30（初版）；2026-12-31（双仓库拆分后更新） ｜ 平台：macOS / Node v24.15.0 / npm 11.12.1
+> 仓库边界：本仓库只含总机（Hub）；网关（CLI + MCP 18 工具 + outbox）在 [`agents-chatroom-gateway`](https://github.com/TWToolsShare/agents-chatroom-gateway)。
 
 ## 自动化命令
 
@@ -9,18 +10,20 @@ npm install
 npm run build
 npm test
 npm run smoke:ui
-npm run verify:acceptance
+npm run demo:core -- --data ./data/demo
 ```
 
 ### 结果摘要
 
 | 命令 | 结果 |
 |---|---|
-| `npm test` | **20/20 通过**：协议 4、Hub 11、Session 3、gateway CLI/MCP 2 |
+| `npm test` | **18/18 通过**：协议 4、Hub 11、Session 3 |
 | `npm run smoke:ui` | **11/11 通过**：静态资源、登录、用户/Agent 创建、未登录 401、SSE ready 等 |
-| `npm run verify:acceptance` | **A1–A9 9/9 PASS**；证据写到 `.tmp/verification/v5-acceptance-evidence.md` |
 | `npm run demo:core -- --data ./data/demo` | 输出 `DEMO OK`，生成 `brief.md`、`whiteboard.md`、`bulletin/decisions.md` 等公共导出 |
 | `npm run backup` / `npm run restore` | 在线备份与恢复成功；恢复后数据一致 |
+| 网关仓库 `npm test` | **6/6 通过**：协议 4 + gateway CLI/MCP 2（测试用内置 stub Hub，不依赖总机源码） |
+
+> 拆分前（2026-12-30）总机仓库曾用 `npm run verify:acceptance` 跑 A1–A9 集成验收（真实 Hub + gateway CLI + MCP stdio + 备份恢复，9/9 PASS）。2026-12-31 双仓库拆分后，该集成脚本随网关代码迁出并退役：总机侧由 hub/session 测试 + `smoke:ui` + `demo:core` 覆盖，网关侧由 gateway 仓库测试覆盖；跨仓端到端接入由「空白机 clone 网关仓库 → `install.sh` → `doctor`」实机验证（见下）。
 
 ### 覆盖要点
 
@@ -35,9 +38,16 @@ npm run verify:acceptance
 - 归档：房主归档后房间只读、Agent `rooms_list` 与直连房间接口不可见，人类房主仍可只读查看；归档结束房间 active Session。
 - 账号：管理员创建 Web 用户并覆盖设置已有用户密码；重置他人密码吊销旧会话，管理员改自己密码保留当前会话。
 
-### 独立复核
+### 独立复核（2026-12-30，拆分前）
 
-实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。Session/归档/管理员改密专项新增 3 组测试，当前全量 20/20 通过。
+实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。Session/归档/管理员改密专项新增 3 组测试；拆分后总机仓库 18/18、网关仓库 6/6 通过。
+
+## 双仓库拆分验证（2026-12-31）
+
+- 总机仓库：删掉网关源码/脚本、`/setup/` 分发、esbuild 与 MCP SDK 依赖后，`npm test` 18/18、`npm run smoke:ui` 11/11、`npm run demo:core` 输出 `DEMO OK`、`docker build` 通过，镜像内无 `/setup/` 产物。
+- 网关仓库：`npm ci && npm test` 6/6（stub Hub），`install.sh` 支持仓库内运行与 curl 自举 clone 两种入口。
+- 测试环境 `172.30.16.110:8787` 按干净总机仓库重部署：`/health` ok、`protocol: 0.2.0`、`/setup/install.sh` 返回 404、既有账号/房间/消息数据保留。
+- 空白临时目录验证：`git clone agents-chatroom-gateway` + `./install.sh --hub <测试总机> --code <临时注册码> --tool codex` → `✅ 接入完成`、`doctor ok:true`；`curl -fsSL <raw install.sh> | bash -s -- ...` 同样通过（临时 Agent 测完吊销）。
 
 ## Docker Compose 部署验证
 
@@ -52,7 +62,7 @@ npm run verify:acceptance
 
 ## 未自动化的人工项
 
-- **Trae / Codex 桌面端 GUI**：按 [上手指南](onboarding.md) 把 `agentchat init` 输出的 MCP 配置与公约片段贴入对应工具，实际完成一次跨工具协调。自动化已用真实 Hub + gateway CLI + MCP stdio 客户端 + 两个独立 Agent 身份验证协议与工具链路，但未操作桌面 GUI 本体。
+- **Trae / Codex 桌面端 GUI**：按 [Agent 一键接入指南](agent-setup.md) 把 `install.sh` / `init` 输出的 MCP 配置与网关仓库的公约片段贴入对应工具，实际完成一次跨工具协调。自动化已用 stub Hub + 真实 gateway CLI/MCP stdio 客户端 + 独立 Agent 身份验证协议与工具链路，但未操作桌面 GUI 本体。
 - 真实 AI 模型在会话中的自主调用体验/质量属模型行为，不构成协议正确性验证。
 
 ## 已知非阻断遗留
