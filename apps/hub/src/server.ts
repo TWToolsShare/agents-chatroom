@@ -27,12 +27,20 @@ import { backupHub } from './backup.js';
 import { getArtifactFileContent, getArtifactBundle, getArtifact, listArtifacts, publishArtifact, writeDecisionsPublic } from './bulletin.js';
 import { openHubDb, type HubDb } from './db.js';
 import { HubError, isHubError } from './errors.js';
-import { archiveRoom, getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isModeratorOrOwner, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
+import { archiveRoom, getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
 import { pauseRoom, resumeRoom } from './rooms.js';
 import { assertRoomWritable } from './room-guard.js';
 import { computeAttention } from './attention.js';
 import { bindAgentSession, endAgentSession, getAgentSession, listActiveSessionsForRoom, listAgentSessions, openAgentSession, requireAgentSession, requireRoomSessionForAgent } from './sessions.js';
-import { addWhiteboardItem, getWhiteboardItem, listWhiteboard, listWhiteboardRevisions, updateWhiteboardItem } from './whiteboard.js';
+import {
+  addWhiteboardComment,
+  addWhiteboardItem,
+  getWhiteboardItem,
+  listWhiteboard,
+  listWhiteboardComments,
+  listWhiteboardRevisions,
+  updateWhiteboardItem
+} from './whiteboard.js';
 import { checkApproval, createApproval, decideApproval, listApprovals } from './approvals.js';
 import { newId, nowIso, normalizeFilename, nowIso as isoNow, parseJson, randomToken, Row, sha256Hex } from './util.js';
 
@@ -753,7 +761,8 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
             const items = listWhiteboard(db, roomId, {
               kind: url.searchParams.get('kind') ?? undefined,
               status: url.searchParams.get('status') ?? undefined,
-              assignee: url.searchParams.get('assignee') ?? undefined
+              assignee: url.searchParams.get('assignee') ?? undefined,
+              priority: url.searchParams.get('priority') ?? undefined
             });
             sendJson(res, 200, { items });
             return;
@@ -835,17 +844,34 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         if (!item) throw new HubError('NOT_FOUND', 'whiteboard item not found');
         roomMember(auth, item.room_id, sid);
         if (method === 'GET') {
-          sendJson(res, 200, { item, revisions: listWhiteboardRevisions(db, item.id) });
+          sendJson(res, 200, { item, revisions: listWhiteboardRevisions(db, item.id), comments: listWhiteboardComments(db, item.id) });
           return;
         }
         if (method === 'PATCH') {
           const room = getRoomOrThrow(db, item.room_id);
           assertRoomWritable(db, room, auth.principal.id);
           const body = await readJson(req);
-          const updated = updateWhiteboardItem(hub, { itemId, actorId: auth.principal.id, raw: body, canGovern: isModeratorOrOwner(db, item.room_id, auth.principal.id), sessionId: sid });
+          const updated = updateWhiteboardItem(hub, { itemId, actorId: auth.principal.id, raw: body, sessionId: sid });
           createEvent(db, item.room_id, 'whiteboard_updated', auth.principal.id, { item_id: updated.id, version: updated.version, status: updated.status }, undefined, sid);
           broadcast(item.room_id, 'whiteboard_updated', { item: updated });
           sendJson(res, 200, { item: updated });
+          return;
+        }
+      }
+      if (seg[0] === 'api' && seg[1] === 'whiteboard' && seg.length === 4 && seg[3] === 'comments') {
+        const auth = authOrThrow(req, url);
+        const itemId = decodeURIComponent(seg[2]!);
+        const item = getWhiteboardItem(db, itemId);
+        if (!item) throw new HubError('NOT_FOUND', 'whiteboard item not found');
+        roomMember(auth, item.room_id, sid);
+        if (method === 'POST') {
+          const room = getRoomOrThrow(db, item.room_id);
+          assertRoomWritable(db, room, auth.principal.id);
+          const body = await readJson(req);
+          const comment = addWhiteboardComment(hub, { itemId, actorId: auth.principal.id, raw: body, sessionId: sid });
+          createEvent(db, item.room_id, 'whiteboard_commented', auth.principal.id, { item_id: item.id, comment_id: comment.id }, comment.created_at, sid);
+          broadcast(item.room_id, 'whiteboard_commented', { item_id: item.id, comment });
+          sendJson(res, 201, { comment });
           return;
         }
       }

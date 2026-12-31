@@ -228,6 +228,9 @@ function migrate(db: DatabaseSync): void {
       author_id TEXT NOT NULL,
       assignee_id TEXT,
       status TEXT NOT NULL DEFAULT 'open',
+      priority TEXT,
+      due_at TEXT,
+      labels_json TEXT NOT NULL DEFAULT '[]',
       version INTEGER NOT NULL DEFAULT 1,
       refs_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
@@ -240,11 +243,22 @@ function migrate(db: DatabaseSync): void {
       text TEXT NOT NULL,
       status TEXT NOT NULL,
       assignee_id TEXT,
+      priority TEXT,
+      due_at TEXT,
+      labels_json TEXT NOT NULL DEFAULT '[]',
       refs_json TEXT NOT NULL,
       edited_by TEXT NOT NULL,
       edited_at TEXT NOT NULL,
       session_id TEXT,
       PRIMARY KEY (item_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS whiteboard_comments (
+      id TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL REFERENCES whiteboard_items(id),
+      author_id TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      session_id TEXT
     );
     CREATE TABLE IF NOT EXISTS approvals (
       id TEXT PRIMARY KEY,
@@ -310,6 +324,7 @@ function migrate(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(room_id, thread_id, seq);
     CREATE INDEX IF NOT EXISTS idx_asks_room_status ON asks(room_id, status);
     CREATE INDEX IF NOT EXISTS idx_whiteboard_room_status ON whiteboard_items(room_id, status);
+    CREATE INDEX IF NOT EXISTS idx_whiteboard_comments_item ON whiteboard_comments(item_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
   `);
   ensureColumn(db, 'rooms', 'archived_at', 'TEXT');
@@ -317,7 +332,13 @@ function migrate(db: DatabaseSync): void {
   ensureColumn(db, 'messages', 'session_id', 'TEXT');
   ensureColumn(db, 'artifacts', 'session_id', 'TEXT');
   ensureColumn(db, 'whiteboard_items', 'session_id', 'TEXT');
+  ensureColumn(db, 'whiteboard_items', 'priority', 'TEXT');
+  ensureColumn(db, 'whiteboard_items', 'due_at', 'TEXT');
+  ensureColumn(db, 'whiteboard_items', 'labels_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'whiteboard_revisions', 'session_id', 'TEXT');
+  ensureColumn(db, 'whiteboard_revisions', 'priority', 'TEXT');
+  ensureColumn(db, 'whiteboard_revisions', 'due_at', 'TEXT');
+  ensureColumn(db, 'whiteboard_revisions', 'labels_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'approvals', 'session_id', 'TEXT');
   ensureColumn(db, 'audit_log', 'session_id', 'TEXT');
   ensureColumn(db, 'rooms', 'paused_at', 'TEXT');

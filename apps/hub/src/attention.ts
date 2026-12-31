@@ -156,7 +156,7 @@ export function computeAttention(db: DatabaseSync, agentId: string, opts: { room
         const itemId = String(payload.item_id ?? '');
         if (!itemId) continue;
         const item = db.prepare('SELECT assignee_id, status FROM whiteboard_items WHERE id = ?').get(itemId) as Row | undefined;
-        if (!item || String(item.assignee_id ?? '') !== agentId || String(item.status) !== 'open') continue;
+        if (!item || String(item.assignee_id ?? '') !== agentId || !['open', 'doing', 'blocked'].includes(String(item.status))) continue;
         pushReason(reasons, 'whiteboard_assigned', Number(row.seq), { whiteboard_id: itemId });
       }
     }

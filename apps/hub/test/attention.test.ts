@@ -103,7 +103,7 @@ describe('Attention feed', () => {
 
     const res = await c.attention(c.aliceCodexToken);
     expect(res.status).toBe(200);
-    expect(res.data.protocol).toBe('0.3.0');
+    expect(res.data.protocol).toBe('0.4.0');
     expect(res.data.wake_required).toBe(true);
     expect(res.data.rooms).toHaveLength(1);
     const room = res.data.rooms[0];
@@ -216,6 +216,14 @@ describe('Attention feed', () => {
     att = await c.attention(c.aliceCodexToken);
     expect(att.data.wake_required).toBe(false);
     expect(kinds(att.data.rooms[0].reasons)).toEqual(['whiteboard_assigned:info']);
+    const doing = await c.agentReq('PATCH', `/api/whiteboard/${wb.data.item.id}`, c.aliceCodexToken, aliceSession, { expected_version: 1, status: 'doing' });
+    expect(doing.status).toBe(200);
+    att = await c.attention(c.aliceCodexToken);
+    expect(kinds(att.data.rooms[0].reasons)).toEqual(['whiteboard_assigned:info']);
+    const done = await c.agentReq('PATCH', `/api/whiteboard/${wb.data.item.id}`, c.aliceCodexToken, aliceSession, { expected_version: 2, status: 'done' });
+    expect(done.status).toBe(200);
+    att = await c.attention(c.aliceCodexToken);
+    expect(kinds(att.data.rooms[0].reasons)).toEqual([]);
   });
 
   it('reports approval_decided to the requester and clears after ack', async () => {
@@ -466,6 +474,8 @@ describe('Auto-turn scoped token (hard whitelist)', () => {
     const wbByFull = await c.agentReq('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, aliceSession, { kind: 'note', text: 'by full' });
     expect(wbByFull.status).toBe(201);
     expect((await asScoped('PATCH', `/api/whiteboard/${wbByFull.data.item.id}`, { expected_version: 1, text: 'hack' })).status).toBe(403);
+    expect((await asScoped('POST', `/api/whiteboard/${wbByFull.data.item.id}/comments`, { body: 'hack' })).status).toBe(403);
+    expect((await asScoped('GET', `/api/whiteboard/${wbByFull.data.item.id}`, undefined, aliceSession)).status).toBe(200);
     expect((await asScoped('POST', `/api/rooms/${c.roomId}/pause`, {})).status).toBe(403);
     expect((await asScoped('POST', `/api/rooms/${c.roomId}/archive`, {})).status).toBe(403);
     expect((await asScoped('POST', '/api/auto-turn-tokens', { room_id: c.roomId })).status).toBe(403);

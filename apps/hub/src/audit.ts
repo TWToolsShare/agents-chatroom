@@ -64,6 +64,12 @@ export function exportRoomTranscript(db: DatabaseSync, roomId: string, format: '
   const asks = db.prepare('SELECT * FROM asks WHERE room_id = ? ORDER BY created_at ASC').all(roomId) as Row[];
   const artifacts = db.prepare('SELECT * FROM artifacts WHERE room_id = ? ORDER BY created_at ASC').all(roomId) as Row[];
   const whiteboard = db.prepare('SELECT * FROM whiteboard_items WHERE room_id = ? ORDER BY created_at ASC').all(roomId) as Row[];
+  const whiteboardRevisions = db
+    .prepare('SELECT r.* FROM whiteboard_revisions r JOIN whiteboard_items i ON i.id = r.item_id WHERE i.room_id = ? ORDER BY i.created_at ASC, r.version ASC')
+    .all(roomId) as Row[];
+  const whiteboardComments = db
+    .prepare('SELECT c.* FROM whiteboard_comments c JOIN whiteboard_items i ON i.id = c.item_id WHERE i.room_id = ? ORDER BY c.created_at ASC, c.rowid ASC')
+    .all(roomId) as Row[];
   const approvals = db.prepare('SELECT * FROM approvals WHERE room_id = ? ORDER BY created_at ASC').all(roomId) as Row[];
   const audit = db.prepare('SELECT * FROM audit_log WHERE room_id = ? ORDER BY seq ASC').all(roomId) as Row[];
 
@@ -82,7 +88,21 @@ export function exportRoomTranscript(db: DatabaseSync, roomId: string, format: '
     );
     asks.forEach((a) => push('ask', { ...a, assignees: parseJson(String(a.assignees_json), []) }));
     artifacts.forEach((a) => push('artifact', { ...a, manifest: parseJson(String(a.manifest_json), {}) }));
-    whiteboard.forEach((w) => push('whiteboard_item', { ...w, refs: parseJson(String(w.refs_json), []) }));
+    whiteboard.forEach((w) =>
+      push('whiteboard_item', {
+        ...w,
+        refs: parseJson(String(w.refs_json), []),
+        labels: parseJson(String(w.labels_json ?? '[]'), [])
+      })
+    );
+    whiteboardRevisions.forEach((r) =>
+      push('whiteboard_revision', {
+        ...r,
+        refs: parseJson(String(r.refs_json), []),
+        labels: parseJson(String(r.labels_json ?? '[]'), [])
+      })
+    );
+    whiteboardComments.forEach((c) => push('whiteboard_comment', c));
     approvals.forEach((a) => push('approval', { ...a, artifact_ids: parseJson(String(a.artifact_ids_json), []) }));
     audit.forEach((a) => push('audit', { ...a, detail: parseJson(String(a.detail_json ?? 'null'), null) }));
     return `${lines.join('\n')}\n`;
@@ -125,7 +145,25 @@ export function exportRoomTranscript(db: DatabaseSync, roomId: string, format: '
   out.push('');
   out.push('## 白板（草稿，不算结论）');
   for (const w of whiteboard) {
-    out.push(`- [${w.kind}/${w.status}] ${w.id}（v${w.version}）· ${w.author_id}${w.assignee_id ? ` → ${w.assignee_id}` : ''} · ${w.text}`);
+    const labels = parseJson<string[]>(String(w.labels_json ?? '[]'), []);
+    const meta = [
+      `[${w.kind}/${w.status}]`,
+      `${w.id}（v${w.version}）`,
+      `${w.author_id}${w.assignee_id ? ` → ${w.assignee_id}` : ''}`
+    ];
+    if (w.priority) meta.push(`优先级 ${w.priority}`);
+    if (w.due_at) meta.push(`截止 ${w.due_at}`);
+    if (labels.length) meta.push(`标签 ${labels.join(', ')}`);
+    meta.push(String(w.text));
+    out.push(`- ${meta.join(' · ')}`);
+    for (const r of whiteboardRevisions.filter((row) => row.item_id === w.id)) {
+      out.push(
+        `  - 修订 v${r.version} · ${r.edited_by} · ${r.edited_at} · ${r.status} · ${r.priority ?? '无优先级'} · ${r.due_at ?? '无截止'} · 标签 ${parseJson<string[]>(String(r.labels_json ?? '[]'), []).join(', ') || '无'}`
+      );
+    }
+    for (const c of whiteboardComments.filter((row) => row.item_id === w.id)) {
+      out.push(`  - 评论 ${c.author_id} · ${c.created_at}：${String(c.body).replace(/\n/g, ' ')}`);
+    }
   }
   out.push('');
   out.push('## 审批');

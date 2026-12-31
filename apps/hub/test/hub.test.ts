@@ -1,11 +1,14 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHubServer, type HubInstance } from '../src/server.js';
+import { openHubDb } from '../src/db.js';
 import { resetRateLimits } from '../src/rooms.js';
 import { backupHub, restoreBackup } from '../src/backup.js';
 import { sha256Hex } from '../src/util.js';
+import { listWhiteboard, listWhiteboardRevisions, mapWhiteboardItem } from '../src/whiteboard.js';
 
 const ADMIN_PASSWORD = 'dev-admin-password';
 const USER_PASSWORD = 'dev-user-password';
@@ -302,36 +305,83 @@ describe('Hub core', () => {
     expect(again.data.agent.id).toBe(agentId);
   });
 
-  it('implements whiteboard permissions, optimistic versioning, limits, and decision separation', async () => {
+  it('implements collaborative whiteboard editing, optimistic versioning, limits, and decision separation', async () => {
     const c = await bootstrap();
+    const dueAt = '2026-12-31T10:00:00.000Z';
     const wb = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, {
       kind: 'todo',
       text: 'tenantId 必传吗？',
-      assignee: 'bob.trae'
+      assignee: 'bob.trae',
+      priority: 'high',
+      due_at: dueAt,
+      labels: ['契约', '契约', '测试']
     });
     expect(wb.status).toBe(201);
     const item = wb.data.item;
     expect(item.version).toBe(1);
     expect(item.author_id).toBe('alice.codex');
-    // non-author cannot edit text
-    const forbidden = await c.req('PATCH', `/api/whiteboard/${item.id}`, c.bobTraeToken, { expected_version: 1, text: '被改了' });
-    expect(forbidden.status).toBe(403);
-    expect(forbidden.data.error.code).toBe('FORBIDDEN');
-    // assignee can mark done
-    const done = await c.req('PATCH', `/api/whiteboard/${item.id}`, c.bobTraeToken, { expected_version: 1, status: 'done' });
+    expect(item.priority).toBe('high');
+    expect(item.due_at).toBe(dueAt);
+    expect(item.labels).toEqual(['契约', '测试']);
+    // any room member can collaborate on any item
+    const doing = await c.req('PATCH', `/api/whiteboard/${item.id}`, c.bobTraeToken, {
+      expected_version: 1,
+      text: 'tenantId 必传，补契约',
+      status: 'doing',
+      priority: 'medium',
+      labels: ['契约']
+    });
+    expect(doing.status).toBe(200);
+    expect(doing.data.item.version).toBe(2);
+    expect(doing.data.item.status).toBe('doing');
+    expect(doing.data.item.author_id).toBe('alice.codex');
+    expect(doing.data.item.labels).toEqual(['契约']);
+    const done = await c.req('PATCH', `/api/whiteboard/${item.id}`, c.aliceCodexToken, { expected_version: 2, status: 'done' });
     expect(done.status).toBe(200);
-    expect(done.data.item.version).toBe(2);
+    expect(done.data.item.version).toBe(3);
     expect(done.data.item.status).toBe('done');
     // stale version conflict returns latest
     const conflict = await c.req('PATCH', `/api/whiteboard/${item.id}`, c.bobTraeToken, { expected_version: 1, status: 'dropped' });
     expect(conflict.status).toBe(409);
     expect(conflict.data.error.code).toBe('VERSION_CONFLICT');
-    expect(conflict.data.error.details.latest.version).toBe(2);
-    // assignee cannot drop or reopen arbitrary items (only complete their own open todo)
+    expect(conflict.data.error.details.latest.version).toBe(3);
+    // non-todo items cannot enter kanban-only columns
     const question = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, { kind: 'question', text: '谁维护错误码？', assignee: 'bob.trae' });
     expect(question.status).toBe(201);
-    const assigneeDrop = await c.req('PATCH', `/api/whiteboard/${question.data.item.id}`, c.bobTraeToken, { expected_version: 1, status: 'dropped' });
-    expect(assigneeDrop.status).toBe(403);
+    const invalidColumn = await c.req('PATCH', `/api/whiteboard/${question.data.item.id}`, c.bobTraeToken, { expected_version: 1, status: 'doing' });
+    expect(invalidColumn.status).toBe(400);
+    const detail = await c.req('GET', `/api/whiteboard/${item.id}`, c.bobTraeToken);
+    expect(detail.status).toBe(200);
+    expect(detail.data.revisions).toHaveLength(3);
+    expect(detail.data.revisions[1].priority).toBe('medium');
+    expect(detail.data.revisions[1].labels).toEqual(['契约']);
+    const comment = await c.req('POST', `/api/whiteboard/${item.id}/comments`, c.bobTraeToken, { body: '  补一条评论  ' });
+    expect(comment.status).toBe(201);
+    expect(comment.data.comment.body).toBe('补一条评论');
+    const detailWithComment = await c.req('GET', `/api/whiteboard/${item.id}`, c.bobTraeToken);
+    expect(detailWithComment.data.comments).toHaveLength(1);
+    expect(detailWithComment.data.comments[0].author_id).toBe('bob.trae');
+    expect(detailWithComment.data.item.version).toBe(3);
+    expect((await c.req('POST', `/api/whiteboard/${item.id}/comments`, c.adminToken, { body: '非成员' })).status).toBe(403);
+    const filtered = await c.req('GET', `/api/rooms/${c.roomId}/whiteboard?priority=medium`, c.bobToken);
+    expect(filtered.status).toBe(200);
+    expect(filtered.data.items.map((entry: any) => entry.id)).toEqual([item.id]);
+    expect((await c.req('GET', `/api/rooms/${c.roomId}/whiteboard?priority=urgent`, c.bobToken)).status).toBe(400);
+    const activeTodo = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, { kind: 'todo', text: '跟进中事项', assignee: 'bob' });
+    expect(activeTodo.status).toBe(201);
+    const doingTodo = await c.req('PATCH', `/api/whiteboard/${activeTodo.data.item.id}`, c.bobToken, { expected_version: 1, status: 'doing' });
+    expect(doingTodo.status).toBe(200);
+    const briefDoing = await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobToken);
+    expect(briefDoing.data.whiteboard.open_todo_count).toBe(1);
+    expect(briefDoing.data.whiteboard.my_open_todos.some((entry: any) => entry.id === activeTodo.data.item.id)).toBe(true);
+    const blockedTodo = await c.req('PATCH', `/api/whiteboard/${activeTodo.data.item.id}`, c.bobToken, { expected_version: 2, status: 'blocked' });
+    expect(blockedTodo.status).toBe(200);
+    expect((await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobToken)).data.whiteboard.open_todo_count).toBe(1);
+    const doneTodo = await c.req('PATCH', `/api/whiteboard/${activeTodo.data.item.id}`, c.bobToken, { expected_version: 3, status: 'done' });
+    expect(doneTodo.status).toBe(200);
+    const briefDone = await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobToken);
+    expect(briefDone.data.whiteboard.open_todo_count).toBe(0);
+    expect(briefDone.data.whiteboard.my_open_todos.some((entry: any) => entry.id === activeTodo.data.item.id)).toBe(false);
     // >4KB rejected
     const tooLong = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, { kind: 'note', text: 'x'.repeat(4097) });
     expect(tooLong.status).toBe(400);
@@ -352,6 +402,73 @@ describe('Hub core', () => {
     expect(brief.data.decisions.length).toBe(1);
     expect(brief.data.whiteboard.open_question_count).toBe(1); // question remains as draft; never in decisions
     expect(brief.data.decisions[0].body).toContain('v2');
+  });
+
+  it('migrates legacy whiteboard tables without rewriting old rows', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agents-chatroom-wb-migrate-'));
+    try {
+      const legacy = new DatabaseSync(join(dataDir, 'hub.sqlite'));
+      legacy.exec(`
+        CREATE TABLE whiteboard_items (
+          id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          text TEXT NOT NULL,
+          author_id TEXT NOT NULL,
+          assignee_id TEXT,
+          status TEXT NOT NULL DEFAULT 'open',
+          version INTEGER NOT NULL DEFAULT 1,
+          refs_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          session_id TEXT
+        );
+        CREATE TABLE whiteboard_revisions (
+          item_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          status TEXT NOT NULL,
+          assignee_id TEXT,
+          refs_json TEXT NOT NULL,
+          edited_by TEXT NOT NULL,
+          edited_at TEXT NOT NULL,
+          session_id TEXT,
+          PRIMARY KEY (item_id, version)
+        );
+      `);
+      legacy
+        .prepare('INSERT INTO whiteboard_items (id, room_id, kind, text, author_id, status, version, refs_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)')
+        .run('wb_legacy', 'room_legacy', 'todo', '旧待办', 'alice.codex', 'open', '[]', '2026-12-30T00:00:00.000Z', '2026-12-30T00:00:00.000Z');
+      legacy
+        .prepare(
+          'INSERT INTO whiteboard_revisions (item_id, version, text, status, assignee_id, refs_json, edited_by, edited_at) VALUES (?, 1, ?, ?, NULL, ?, ?, ?)'
+        )
+        .run('wb_legacy', '旧待办', 'open', '[]', 'alice.codex', '2026-12-30T00:00:00.000Z');
+      legacy.close();
+
+      const hub = openHubDb(dataDir);
+      const itemColumns = hub.db.prepare('PRAGMA table_info(whiteboard_items)').all() as Array<{ name?: string }>;
+      expect(itemColumns.some((column) => column.name === 'priority')).toBe(true);
+      expect(itemColumns.some((column) => column.name === 'due_at')).toBe(true);
+      expect(itemColumns.some((column) => column.name === 'labels_json')).toBe(true);
+      const commentTable = hub.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'whiteboard_comments'").get() as { name?: string } | undefined;
+      expect(commentTable?.name).toBe('whiteboard_comments');
+      const items = listWhiteboard(hub.db, 'room_legacy');
+      expect(items).toHaveLength(1);
+      const item = items[0]!;
+      expect(item.status).toBe('open');
+      expect(item.priority).toBeNull();
+      expect(item.due_at).toBeNull();
+      expect(item.labels).toEqual([]);
+      expect(item.text).toBe('旧待办');
+      const revisions = listWhiteboardRevisions(hub.db, 'wb_legacy');
+      expect(revisions).toHaveLength(1);
+      expect(revisions[0]!.labels).toEqual([]);
+      expect(revisions[0]!.refs).toEqual([]);
+      hub.db.close();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('publishes immutable artifacts with supersedes, sha256, secret blocking and pull bundle', async () => {
@@ -496,7 +613,16 @@ describe('Hub core', () => {
     const c = await bootstrap();
     const hello = await c.req('POST', `/api/rooms/${c.roomId}/messages`, c.aliceToken, { intent: 'fyi', to: ['bob.trae'], body: 'hello', idempotency_key: 'h1' });
     const helloThreadId = hello.data.message.thread_id;
-    await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, { kind: 'todo', text: '补错误码表', assignee: 'bob.trae' });
+    const wbBeforeClose = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceCodexToken, {
+      kind: 'todo',
+      text: '补错误码表',
+      assignee: 'bob.trae',
+      priority: 'high',
+      due_at: '2026-12-31T10:00:00.000Z',
+      labels: ['错误码']
+    });
+    expect(wbBeforeClose.status).toBe(201);
+    expect((await c.req('POST', `/api/whiteboard/${wbBeforeClose.data.item.id}/comments`, c.bobToken, { body: '关闭前评论' })).status).toBe(201);
     const preCloseApproval = await c.req('POST', `/api/rooms/${c.roomId}/approvals`, c.bobTraeToken, { action: 'deploy', target_system: 'test', summary: 'close test', risk: '低', digest: 'sha256:close' });
     expect(preCloseApproval.status).toBe(201);
     const closed = await c.req('POST', `/api/rooms/${c.roomId}/close`, c.aliceToken, {});
@@ -514,6 +640,13 @@ describe('Hub core', () => {
     const exportMd = await c.req('GET', `/api/rooms/${c.roomId}/export?format=md`, c.aliceToken);
     expect(exportMd.status).toBe(200);
     expect(String(exportMd.data)).toContain('hello');
+    expect(String(exportMd.data)).toContain('关闭前评论');
+    expect(String(exportMd.data)).toContain('优先级 high');
+    expect(String(exportMd.data)).toContain('标签 错误码');
+    const exportJsonl = await c.req('GET', `/api/rooms/${c.roomId}/export?format=jsonl`, c.aliceToken);
+    expect(exportJsonl.status).toBe(200);
+    expect(String(exportJsonl.data)).toContain('"type":"whiteboard_revision"');
+    expect(String(exportJsonl.data)).toContain('"type":"whiteboard_comment"');
     expect((await c.req('GET', `/api/rooms/${c.roomId}/export`, c.bobToken)).status).toBe(403);
     const stats = await c.req('GET', '/api/admin/stats', c.adminToken);
     expect(stats.status).toBe(200);
@@ -583,6 +716,34 @@ describe('Hub core', () => {
     expect(text).toContain('id: 1');
     expect(text).toContain('event: message');
     expect(text).toContain('"seq":1');
+  });
+
+  it('replays whiteboard_commented SSE events for collaborators', async () => {
+    const c = await bootstrap();
+    const item = await c.req('POST', `/api/rooms/${c.roomId}/whiteboard`, c.aliceToken, { kind: 'todo', text: 'SSE 评论事项' });
+    expect(item.status).toBe(201);
+    const comment = await c.req('POST', `/api/whiteboard/${item.data.item.id}/comments`, c.bobToken, { body: '评论事件' });
+    expect(comment.status).toBe(201);
+    await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.bobTraeToken);
+    const sessions = await c.req('GET', '/api/sessions', c.bobTraeToken);
+    const bobSession = sessions.data.sessions.find((s: any) => s.status === 'active' && s.room_id === c.roomId);
+    const controller = new AbortController();
+    const res = await fetch(`${c.hub.url}/api/events?token=${encodeURIComponent(c.bobTraeToken)}&room=${encodeURIComponent(c.roomId)}&after_seq=0`, {
+      headers: { 'x-agentchat-session': bobSession.id },
+      signal: controller.signal
+    });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    for (let i = 0; i < 60 && !text.includes('event: whiteboard_commented'); i++) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    controller.abort();
+    expect(text).toContain('event: whiteboard_commented');
+    expect(text).toContain(comment.data.comment.id);
   });
 
   it('scopes idempotency keys per room and blocks cross-room data leak after removal', async () => {

@@ -28,8 +28,25 @@ try {
     'app.js 聊天页自动刷新（3 秒轮询 + 隐藏暂停 + 保留输入）',
     js.includes('startChatAutoRefresh') && js.includes('refreshChatSilently') && js.includes("addEventListener('visibilitychange'") && js.includes('chat-messages') && js.includes('3000')
   ]);
+  checks.push([
+    'app.js 白板/看板视图与拖拽/状态切换',
+    ['whiteboardView', 'renderWhiteboardView', 'wb-board', 'data-wb-column', 'data-wb-status-select', 'wb-status-select'].every((s) => js.includes(s))
+  ]);
+  checks.push([
+    'app.js 协作评论/历史/冲突与 UTC+8 截止时间',
+    ['wb-comment-form', 'whiteboard_commented', '变更历史', 'VERSION_CONFLICT', 'isoToShanghaiInput', 'shanghaiInputToIso', 'refreshWhiteboardSilently'].every((s) => js.includes(s))
+  ]);
+  checks.push([
+    'app.js 白板视图持久化/草稿版本保护/房间只读刷新',
+    ['sessionStorage', 'saveWhiteboardUi', 'loadWhiteboardUi', 'wbDirty', 'wbVer', 'room_archived'].every((s) => js.includes(s))
+  ]);
   const cssRes = await get('/style.css');
   checks.push(['GET /style.css 200', cssRes.status === 200]);
+  const css = await cssRes.text();
+  checks.push([
+    'style.css 看板四列/拖拽/评论详情样式',
+    ['.wb-board', '.wb-column', '.wb-column.drag-over', '.wb-card', '.wb-comment-form', '.wb-history'].every((s) => css.includes(s))
+  ]);
   const unauth = await get('/api/rooms');
   checks.push(['未登录 /api/rooms → 401', unauth.status === 401]);
   const loginRes = await fetch(hub.url + '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: ADMIN_PASSWORD }) });

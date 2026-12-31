@@ -12,6 +12,11 @@ const state = {
   brief: null,
   messages: [],
   whiteboard: [],
+  whiteboardView: 'notes',
+  whiteboardDetailId: null,
+  whiteboardDetail: null,
+  whiteboardFilters: { assignee: '', priority: '', overdue: false, showDropped: false },
+  whiteboardRefreshing: false,
   artifacts: [],
   approvals: [],
   agents: [],
@@ -37,8 +42,61 @@ const esc = (value) =>
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 
+const DISPLAY_TIME_ZONE = 'Asia/Shanghai';
+const dateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: DISPLAY_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23'
+});
+const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: DISPLAY_TIME_ZONE,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23'
+});
+
+function fmtDateTime(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (String(value).startsWith('9999-12-31')) return '永不过期';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const parts = Object.fromEntries(dateTimeFormatter.formatToParts(date).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
 function fmtExpiry(value) {
-  return String(value ?? '').startsWith('9999-12-31') ? '永不过期' : value;
+  return fmtDateTime(value);
+}
+
+function isoToShanghaiInput(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = Object.fromEntries(dateTimeFormatter.formatToParts(date).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+function shanghaiInputToIso(value) {
+  if (!value) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2})?$/.exec(String(value));
+  if (!match) return undefined;
+  const date = new Date(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:00+08:00`);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+function agentHue(id) {
+  let hash = 2166136261;
+  for (const char of String(id ?? '')) {
+    hash ^= char.codePointAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return ((hash >>> 0) % 3600) / 10;
 }
 
 function toast(message, isError = false) {
@@ -175,7 +233,7 @@ async function refreshChatSilently() {
       }
     }
     const hint = $('#chat-refresh-hint');
-    if (hint) hint.textContent = `自动刷新中 · 每 3 秒 · 最近 ${new Date().toLocaleTimeString()}`;
+    if (hint) hint.textContent = `自动刷新中 · 每 3 秒 · 最近 ${timeFormatter.format(new Date())}（UTC+8）`;
   } catch {
     // silent poll; SSE/manual refresh still cover errors
   } finally {
@@ -226,10 +284,12 @@ function connectSse() {
       if (state.view === 'room' && payload.room_id === state.roomId) {
         window.clearTimeout(state.refreshTimer);
         state.refreshTimer = window.setTimeout(() => {
-          if (['member_added', 'member_removed', 'member_role_changed', 'room_paused', 'room_resumed'].includes(payload.type)) {
+          if (['member_added', 'member_removed', 'member_role_changed', 'room_paused', 'room_resumed', 'room_closed', 'room_archived'].includes(payload.type)) {
             loadRoomDetail().then(() => loadRoomTab());
           } else if (state.tab === 'chat' && ['message', 'ask_closed'].includes(payload.type)) {
             void refreshChatSilently();
+          } else if (state.tab === 'whiteboard' && ['whiteboard_added', 'whiteboard_updated', 'whiteboard_commented'].includes(payload.type)) {
+            void refreshWhiteboardSilently();
           } else {
             loadRoomTab();
           }
@@ -237,7 +297,7 @@ function connectSse() {
       }
       if (state.view === 'rooms') loadRooms();
     };
-    for (const type of ['message', 'ask_closed', 'thread_resumed', 'whiteboard_added', 'whiteboard_updated', 'artifact_published', 'approval_requested', 'approval_decided', 'room_closed', 'room_paused', 'room_resumed', 'member_added', 'member_removed', 'member_role_changed']) {
+    for (const type of ['message', 'ask_closed', 'thread_resumed', 'whiteboard_added', 'whiteboard_updated', 'whiteboard_commented', 'artifact_published', 'approval_requested', 'approval_decided', 'room_closed', 'room_archived', 'room_paused', 'room_resumed', 'member_added', 'member_removed', 'member_role_changed']) {
       es.addEventListener(type, onEvent);
     }
   } catch {
@@ -325,6 +385,11 @@ async function openRoom(roomId, tab = 'brief') {
   state.tab = ROOM_TABS.includes(tab) ? tab : 'brief';
   state.enrollResult = null;
   state.messages = [];
+  const whiteboardUi = loadWhiteboardUi(roomId);
+  state.whiteboardView = whiteboardUi.view;
+  state.whiteboardDetailId = null;
+  state.whiteboardDetail = null;
+  state.whiteboardFilters = whiteboardUi.filters;
   pushRoute('room', state.roomId, state.tab);
   await loadRoomDetail();
   await loadRoomTab();
@@ -348,8 +413,7 @@ async function loadRoomTab() {
       const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/messages?limit=300&latest=1`);
       state.messages = data.items || [];
     } else if (state.tab === 'whiteboard') {
-      const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/whiteboard`);
-      state.whiteboard = data.items || [];
+      await loadWhiteboardData();
     } else if (state.tab === 'bulletin') {
       const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/artifacts`);
       state.artifacts = data.items || [];
@@ -666,12 +730,12 @@ function renderBrief() {
     const active = m.principal_type === 'agent' ? activeByAgent.get(m.principal_id) : null;
     const sessionCell = m.principal_type === 'agent'
       ? active
-        ? `<span class="pill open">${esc(active.label || active.id.slice(0, 12))}</span><span class="meta"> ${esc(active.last_seen_at)}</span>`
+        ? `<span class="pill open">${esc(active.label || active.id.slice(0, 12))}</span><span class="meta"> ${esc(fmtDateTime(active.last_seen_at))}</span>`
         : '<span class="pill">未接入</span>'
       : '—';
     return `<tr><td>${esc(m.principal_id)}</td><td>${esc(m.principal_type)}</td><td>${esc(m.role)}</td><td>${sessionCell}</td></tr>`;
   }).join('');
-  const decisions = b.decisions.length ? `<ul class="sublist">${b.decisions.map((d) => `<li><strong>${esc(d.sender_id)}</strong> · ${esc(d.created_at)}<div class="msg-body">${esc(d.body)}</div></li>`).join('')}</ul>` : '<div class="empty">暂无已定结论。</div>';
+  const decisions = b.decisions.length ? `<ul class="sublist">${b.decisions.map((d) => `<li><strong>${esc(d.sender_id)}</strong> · ${esc(fmtDateTime(d.created_at))}<div class="msg-body">${esc(d.body)}</div></li>`).join('')}</ul>` : '<div class="empty">暂无已定结论。</div>';
   const asks = b.open_asks.length ? `<table><thead><tr><th>负责人</th><th>类型</th><th>发起人</th><th>问题</th></tr></thead><tbody>${b.open_asks.map((a) => `<tr><td>${esc(a.assignees.join(', '))}</td><td>${esc(a.intent)}</td><td>${esc(a.created_by)}</td><td><code>${esc(a.id)}</code></td></tr>`).join('')}</tbody></table>` : '<div class="empty">没有未决 ask。</div>';
   const artifacts = b.latest_artifacts.length ? `<ul class="sublist">${b.latest_artifacts.map((a) => `<li><span class="pill">${esc(a.kind)}</span> ${esc(a.summary)} · ${esc(a.publisher_id)} · <code>${esc(a.id)}</code></li>`).join('')}</ul>` : '<div class="empty">公告栏暂无产物。</div>';
   return `
@@ -704,13 +768,19 @@ function renderBrief() {
 }
 
 function chatMessagesHtml(messages) {
+  const agentIds = new Set(state.members.filter((member) => member.principal_type === 'agent').map((member) => member.principal_id));
   return messages.length
     ? messages
         .map(
-          (m) => `<div class="msg ${esc(m.intent)}">
-            <div class="msg-head"><strong>${esc(m.sender_id)}</strong><span class="pill">${esc(m.intent)}</span>${m.to.length ? `<span>→ ${esc(m.to.join(', '))}</span>` : ''}<span>seq ${m.seq}</span><span>${esc(m.created_at)}</span><span>thread <code>${esc(m.thread_id)}</code></span></div>
+          (m) => {
+            const isAgent = agentIds.has(m.sender_id);
+            const className = `msg ${esc(m.intent)}${isAgent ? ' agent-colored' : ''}`;
+            const style = isAgent ? ` style="--agent-hue: ${agentHue(m.sender_id)}"` : '';
+            return `<div class="${className}"${style}>
+            <div class="msg-head"><strong>${esc(m.sender_id)}</strong><span class="pill">${esc(m.intent)}</span>${m.to.length ? `<span>→ ${esc(m.to.join(', '))}</span>` : ''}<span>seq ${m.seq}</span><span>${esc(fmtDateTime(m.created_at))}</span><span>thread <code>${esc(m.thread_id)}</code></span></div>
             <div class="msg-body">${esc(m.body)}</div>
-          </div>`
+          </div>`;
+          }
         )
         .join('')
     : '<div class="empty">还没有消息。需要协调时再发消息，不需要时不打扰。</div>';
@@ -732,42 +802,410 @@ function renderChat() {
     </div>`;
 }
 
-function renderWhiteboard() {
-  const cards = state.whiteboard.length
-    ? state.whiteboard
-        .map((item) => {
-          const authorOrGovern = isHuman() && (item.author_id === state.me.principal.id || canGovern());
-          const canEditText = authorOrGovern;
-          const canCompleteTodo = authorOrGovern || (isHuman() && item.assignee_id === state.me.principal.id && item.kind === 'todo' && item.status === 'open');
-          const canDrop = authorOrGovern;
-          return `<div class="wb-item ${esc(item.status)}">
-            <div class="row between"><span class="pill">${esc(item.kind)}</span><span class="pill draft">草稿</span></div>
-            <div class="wb-text">${esc(item.text)}</div>
-            <div class="wb-meta">作者 ${esc(item.author_id)}${item.assignee_id ? ` → ${esc(item.assignee_id)}` : ''} · ${esc(item.status)} · v${item.version} · <code>${esc(item.id)}</code></div>
-            <div class="row" style="margin-top:8px">
-              ${canCompleteTodo && item.status === 'open' ? `<button class="btn small" data-wb-done="${esc(item.id)}" data-ver="${item.version}">打勾完成</button>` : ''}
-              ${canDrop && item.status === 'open' ? `<button class="btn small danger" data-wb-drop="${esc(item.id)}" data-ver="${item.version}">作废</button>` : ''}
-              ${canEditText ? `<button class="btn small" data-wb-edit="${esc(item.id)}" data-ver="${item.version}">编辑文字</button>` : ''}
-            </div>
-          </div>`;
-        })
-        .join('')
-    : '<div class="empty">白板为空。</div>';
-  return `
-    <div class="card">
-      <h3>白板（可写草稿区）</h3>
-      <div class="draft-note">白板是结构化草稿：便签 / 待办 / 未决问题。只能改自己贴的条目；不算结论、不算授权；定下来要发 decision 或发布到公告栏。</div>
-      <div class="wb-grid">${cards}</div>
+const WB_STATUS_LABELS = { open: '待办', doing: '进行中', blocked: '阻塞', done: '已完成', dropped: '已取消' };
+const WB_NON_TODO_STATUS_LABELS = { open: '开放', done: '已处理', dropped: '已取消' };
+const WB_PRIORITY_LABELS = { high: '高', medium: '中', low: '低' };
+const WB_KIND_LABELS = { note: '便签', question: '未决问题', todo: '待办' };
+const WB_TODO_COLUMNS = ['open', 'doing', 'blocked', 'done'];
+const WB_PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
+
+function wbStatusLabel(status, kind) {
+  return kind === 'todo' ? WB_STATUS_LABELS[status] || status : WB_NON_TODO_STATUS_LABELS[status] || status;
+}
+
+function wbPriorityLabel(priority) {
+  return WB_PRIORITY_LABELS[priority] || '';
+}
+
+function wbKindLabel(kind) {
+  return WB_KIND_LABELS[kind] || kind;
+}
+
+function whiteboardUiKey(roomId) {
+  return `agentchat_wb_ui_${roomId}`;
+}
+
+function loadWhiteboardUi(roomId) {
+  const fallback = {
+    view: 'notes',
+    filters: { assignee: '', priority: '', overdue: false, showDropped: false }
+  };
+  try {
+    const raw = sessionStorage.getItem(whiteboardUiKey(roomId));
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    const priority = ['high', 'medium', 'low'].includes(parsed?.filters?.priority) ? parsed.filters.priority : '';
+    return {
+      view: parsed?.view === 'board' ? 'board' : 'notes',
+      filters: {
+        assignee: String(parsed?.filters?.assignee || ''),
+        priority,
+        overdue: Boolean(parsed?.filters?.overdue),
+        showDropped: Boolean(parsed?.filters?.showDropped)
+      }
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveWhiteboardUi() {
+  if (!state.roomId) return;
+  try {
+    sessionStorage.setItem(
+      whiteboardUiKey(state.roomId),
+      JSON.stringify({ view: state.whiteboardView, filters: state.whiteboardFilters })
+    );
+  } catch {
+    // sessionStorage is an enhancement
+  }
+}
+
+function parseLabelsInput(value) {
+  const result = [];
+  const seen = new Set();
+  for (const raw of String(value || '').split(/[,，\n]/)) {
+    const label = raw.trim();
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    result.push(label);
+  }
+  return result;
+}
+
+function wbIsOverdue(item) {
+  if (!item.due_at || item.status === 'done' || item.status === 'dropped') return false;
+  const due = Date.parse(item.due_at);
+  return Number.isFinite(due) && due < Date.now();
+}
+
+function wbMatchesFilters(item) {
+  const filters = state.whiteboardFilters;
+  const assignee = String(filters.assignee || '').trim().toLowerCase();
+  if (assignee && !String(item.assignee_id || '').toLowerCase().includes(assignee)) return false;
+  if (filters.priority && item.priority !== filters.priority) return false;
+  if (filters.overdue && !wbIsOverdue(item)) return false;
+  return true;
+}
+
+function wbSortTodos(left, right) {
+  const priority = (WB_PRIORITY_ORDER[left.priority || 'medium'] ?? 1) - (WB_PRIORITY_ORDER[right.priority || 'medium'] ?? 1);
+  if (priority) return priority;
+  const leftDue = left.due_at ? Date.parse(left.due_at) : Number.POSITIVE_INFINITY;
+  const rightDue = right.due_at ? Date.parse(right.due_at) : Number.POSITIVE_INFINITY;
+  if (leftDue !== rightDue) return leftDue - rightDue;
+  return Date.parse(right.updated_at) - Date.parse(left.updated_at);
+}
+
+function wbStatusOptions(item) {
+  const statuses = item.kind === 'todo' ? ['open', 'doing', 'blocked', 'done', 'dropped'] : ['open', 'done', 'dropped'];
+  return statuses
+    .map((status) => `<option value="${status}"${status === item.status ? ' selected' : ''}>${esc(wbStatusLabel(status, item.kind))}</option>`)
+    .join('');
+}
+
+async function loadWhiteboardData() {
+  const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/whiteboard`);
+  state.whiteboard = data.items || [];
+  if (!state.whiteboardDetailId) {
+    state.whiteboardDetail = null;
+    return;
+  }
+  try {
+    state.whiteboardDetail = await api('GET', `/api/whiteboard/${encodeURIComponent(state.whiteboardDetailId)}`);
+  } catch {
+    state.whiteboardDetailId = null;
+    state.whiteboardDetail = null;
+  }
+}
+
+function rerenderWhiteboardView() {
+  const host = $('#wb-view-host');
+  if (!host) return;
+  host.innerHTML = renderWhiteboardView();
+  bindWhiteboardView();
+}
+
+function rerenderWhiteboardDetail() {
+  const host = $('#wb-detail-host');
+  if (!host) return;
+  host.innerHTML = renderWhiteboardDetail();
+  bindWhiteboardDetail();
+}
+
+function rerenderWhiteboardDetailPreservingComment() {
+  const draft = $('#wb-detail-comment')?.value ?? '';
+  rerenderWhiteboardDetail();
+  const input = $('#wb-detail-comment');
+  if (input) input.value = draft;
+}
+
+async function openWhiteboardDetail(itemId) {
+  try {
+    const data = await api('GET', `/api/whiteboard/${encodeURIComponent(itemId)}`);
+    state.whiteboardDetailId = itemId;
+    state.whiteboardDetail = data;
+    rerenderWhiteboardDetail();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function refreshWhiteboardSilently() {
+  if (state.view !== 'room' || state.tab !== 'whiteboard' || !state.roomId || state.whiteboardRefreshing || document.visibilityState === 'hidden') return;
+  state.whiteboardRefreshing = true;
+  const previousDetail = state.whiteboardDetail ? JSON.stringify(state.whiteboardDetail) : null;
+  const previousVersion = state.whiteboardDetail?.item?.version ?? null;
+  const commentDraft = $('#wb-detail-comment')?.value ?? '';
+  const form = $('#wb-detail-form');
+  const formDraft = form ? Object.fromEntries(new FormData(form).entries()) : null;
+  const formDirty = form?.dataset.wbDirty === '1';
+  const formBaseVersion = form?.dataset.wbVer ? Number(form.dataset.wbVer) : previousVersion;
+  try {
+    await loadWhiteboardData();
+    rerenderWhiteboardView();
+    const nextDetail = state.whiteboardDetail ? JSON.stringify(state.whiteboardDetail) : null;
+    if (previousDetail === nextDetail) return;
+    rerenderWhiteboardDetail();
+    const commentInput = $('#wb-detail-comment');
+    if (commentInput) commentInput.value = commentDraft;
+    if (formDraft && formDirty && state.whiteboardDetail) {
+      const nextForm = $('#wb-detail-form');
+      if (nextForm) {
+        for (const [name, value] of Object.entries(formDraft)) {
+          const field = nextForm.elements.namedItem(name);
+          if (field && 'value' in field) field.value = value;
+        }
+        nextForm.dataset.wbDirty = '1';
+        if (formBaseVersion) nextForm.dataset.wbVer = String(formBaseVersion);
+      }
+    }
+    if (previousDetail && state.whiteboardDetail && previousVersion !== state.whiteboardDetail.item.version) {
+      toast(formDirty ? '事项已被其他成员更新；已保留你的编辑草稿，保存时将校验版本' : '事项已被其他成员更新，已刷新为最新版本');
+    }
+  } catch {
+    // SSE/manual refresh still cover errors
+  } finally {
+    state.whiteboardRefreshing = false;
+  }
+}
+
+async function patchWhiteboardItem(itemId, expectedVersion, payload) {
+  try {
+    await api('PATCH', `/api/whiteboard/${encodeURIComponent(itemId)}`, { ...payload, expected_version: expectedVersion });
+    await loadWhiteboardData();
+    rerenderWhiteboardView();
+    if (state.whiteboardDetailId === itemId) rerenderWhiteboardDetailPreservingComment();
+  } catch (error) {
+    if (error.code === 'VERSION_CONFLICT') {
+      const latestVersion = error.details?.latest?.version;
+      toast(`事项已被其他成员更新${latestVersion ? `（最新版本 v${latestVersion}）` : ''}，已刷新`, true);
+      try {
+        await loadWhiteboardData();
+        rerenderWhiteboardView();
+        rerenderWhiteboardDetailPreservingComment();
+      } catch {
+        // keep conflict message
+      }
+      return;
+    }
+    toast(error.message, true);
+  }
+}
+
+function renderWhiteboardFilters() {
+  const filters = state.whiteboardFilters;
+  return `<div class="wb-filters">
+    <label class="field">负责人<input data-wb-filter="assignee" value="${esc(filters.assignee)}" placeholder="筛选负责人" /></label>
+    <label class="field">优先级<select data-wb-filter="priority">
+      <option value="">全部</option>
+      ${['high', 'medium', 'low'].map((priority) => `<option value="${priority}"${filters.priority === priority ? ' selected' : ''}>${esc(wbPriorityLabel(priority))}</option>`).join('')}
+    </select></label>
+    <label class="wb-check"><input type="checkbox" data-wb-filter="overdue"${filters.overdue ? ' checked' : ''} />只看逾期</label>
+    <label class="wb-check"><input type="checkbox" data-wb-filter="showDropped"${filters.showDropped ? ' checked' : ''} />显示已取消</label>
+    <button class="btn small" type="button" id="wb-refresh">刷新</button>
+  </div>`;
+}
+
+function renderNoteCard(item) {
+  return `<div class="wb-item ${esc(item.status)}" data-wb-open="${esc(item.id)}">
+    <div class="row between"><span class="pill">${esc(wbKindLabel(item.kind))}</span><span class="pill draft">${esc(wbStatusLabel(item.status, item.kind))}</span></div>
+    <div class="wb-text">${esc(item.text)}</div>
+    <div class="wb-meta">作者 ${esc(item.author_id)}${item.assignee_id ? ` → ${esc(item.assignee_id)}` : ''} · v${item.version}${item.comment_count ? ` · 评论 ${item.comment_count}` : ''}</div>
+  </div>`;
+}
+
+function renderBoardCard(item) {
+  const priority = item.priority || 'medium';
+  const overdue = wbIsOverdue(item);
+  const labels = (item.labels || []).length
+    ? `<div class="wb-labels">${item.labels.map((label) => `<span class="wb-label">${esc(label)}</span>`).join('')}</div>`
+    : '';
+  return `<article class="wb-card" draggable="true" data-wb-card="${esc(item.id)}" data-wb-version="${item.version}" data-wb-open="${esc(item.id)}">
+    <div class="wb-card-head"><span class="wb-priority ${esc(priority)}">${esc(wbPriorityLabel(priority))}</span><span class="wb-card-version">v${item.version}</span></div>
+    <div class="wb-card-title">${esc(item.text)}</div>
+    ${labels}
+    <div class="wb-card-meta">
+      <span>${item.assignee_id ? `负责人 ${esc(item.assignee_id)}` : '未分配'}</span>
+      ${item.due_at ? `<span class="wb-due${overdue ? ' overdue' : ''}">${esc(fmtDateTime(item.due_at))}</span>` : '<span class="muted">无截止</span>'}
     </div>
-    <div class="card">
-      <h3>贴一条</h3>
-      <form id="wb-form" class="form-grid">
-        <label class="field">类型<select name="kind"><option value="question">未决问题</option><option value="todo">待办</option><option value="note">便签</option></select></label>
-        <label class="field">负责人（可选，用户名或 Agent ID）<input name="assignee" placeholder="bob.trae" /></label>
-        <label class="field" style="grid-column:1/-1">内容（≤4 KB）<textarea name="text" required></textarea></label>
-        <button class="btn primary" type="submit">贴到白板</button>
+    <div class="wb-card-foot">
+      <span class="muted">${item.comment_count ? `评论 ${item.comment_count}` : '暂无评论'}</span>
+      <select class="wb-status-select" data-wb-status-select="${esc(item.id)}" data-wb-version="${item.version}" aria-label="切换事项状态">${wbStatusOptions(item)}</select>
+    </div>
+  </article>`;
+}
+
+function renderWhiteboardView() {
+  if (state.whiteboardView === 'notes') {
+    const notes = state.whiteboard.filter((item) => item.kind !== 'todo');
+    return notes.length ? `<div class="wb-grid">${notes.map(renderNoteCard).join('')}</div>` : '<div class="empty">白板还没有便签或问题。</div>';
+  }
+  const todos = state.whiteboard.filter((item) => item.kind === 'todo' && wbMatchesFilters(item));
+  const columns = WB_TODO_COLUMNS.map((status) => {
+    const items = todos.filter((item) => item.status === status).slice().sort(wbSortTodos);
+    return `<section class="wb-column" data-wb-column="${status}">
+      <div class="wb-column-head"><strong>${esc(wbStatusLabel(status, 'todo'))}</strong><span class="wb-column-count">${items.length}</span></div>
+      <div class="wb-column-body">${items.length ? items.map(renderBoardCard).join('') : '<div class="empty small">拖到这里</div>'}</div>
+    </section>`;
+  }).join('');
+  const archived = state.whiteboardFilters.showDropped
+    ? state.whiteboard.filter((item) => item.kind === 'todo' && item.status === 'dropped' && wbMatchesFilters(item)).slice().sort(wbSortTodos)
+    : [];
+  const archivedHtml = state.whiteboardFilters.showDropped
+    ? `<div class="wb-archived"><div class="wb-column-head"><strong>已取消归档</strong><span class="wb-column-count">${archived.length}</span></div><div class="wb-grid">${archived.length ? archived.map(renderBoardCard).join('') : '<div class="empty small">没有已取消事项。</div>'}</div></div>`
+    : '';
+  return `<div class="wb-board">${columns}</div>${archivedHtml}`;
+}
+
+function renderWhiteboardCreateForm() {
+  if (state.room?.status !== 'open') {
+    return `<div class="card" id="wb-create-card"><div class="empty">房间已关闭或归档，白板与看板只读。</div></div>`;
+  }
+  if (state.whiteboardView === 'board') {
+    return `<div class="card" id="wb-create-card">
+      <h3>新建事项</h3>
+      <form id="wb-form" class="form-grid" data-wb-kind="todo">
+        <label class="field" style="grid-column:1/-1">事项内容（≤4 KB）<textarea name="text" required placeholder="背景 / 需要完成什么"></textarea></label>
+        <label class="field">负责人（可选）<input name="assignee" placeholder="bob.trae" /></label>
+        <label class="field">优先级<select name="priority"><option value="medium" selected>中</option><option value="high">高</option><option value="low">低</option></select></label>
+        <label class="field">截止时间（UTC+8）<input type="datetime-local" name="due_at" /></label>
+        <label class="field">标签（逗号分隔，最多 8 个）<input name="labels" placeholder="联调, 契约" /></label>
+        <button class="btn primary" type="submit">新建事项</button>
       </form>
     </div>`;
+  }
+  return `<div class="card" id="wb-create-card">
+    <h3>贴到白板</h3>
+    <form id="wb-form" class="form-grid" data-wb-kind="note">
+      <label class="field">类型<select name="kind"><option value="question">未决问题</option><option value="note">便签</option></select></label>
+      <label class="field">负责人（可选）<input name="assignee" placeholder="bob.trae" /></label>
+      <label class="field" style="grid-column:1/-1">内容（≤4 KB）<textarea name="text" required></textarea></label>
+      <button class="btn primary" type="submit">贴到白板</button>
+    </form>
+  </div>`;
+}
+
+function revisionDiff(previous, current, kind) {
+  if (!previous) return '创建条目';
+  const changes = [];
+  if (previous.text !== current.text) changes.push('正文修改');
+  if (previous.status !== current.status) changes.push(`状态 ${wbStatusLabel(previous.status, kind)} → ${wbStatusLabel(current.status, kind)}`);
+  if (String(previous.assignee_id || '') !== String(current.assignee_id || '')) {
+    changes.push(`负责人 ${previous.assignee_id || '无'} → ${current.assignee_id || '无'}`);
+  }
+  if (String(previous.priority || '') !== String(current.priority || '')) {
+    changes.push(`优先级 ${wbPriorityLabel(previous.priority) || '无'} → ${wbPriorityLabel(current.priority) || '无'}`);
+  }
+  if (String(previous.due_at || '') !== String(current.due_at || '')) changes.push('截止时间更新');
+  if (JSON.stringify(previous.labels || []) !== JSON.stringify(current.labels || [])) changes.push('标签更新');
+  if (JSON.stringify(previous.refs || []) !== JSON.stringify(current.refs || [])) changes.push('关联更新');
+  return changes.join('；') || '字段已更新';
+}
+
+function renderWhiteboardDetail() {
+  if (!state.whiteboardDetailId || !state.whiteboardDetail?.item) return '';
+  const item = state.whiteboardDetail.item;
+  const revisions = state.whiteboardDetail.revisions || [];
+  const comments = state.whiteboardDetail.comments || [];
+  const writable = state.room?.status === 'open';
+  const trackingFields = item.kind === 'todo'
+    ? `<label class="field">优先级<select name="priority">
+        ${['high', 'medium', 'low'].map((priority) => `<option value="${priority}"${(item.priority || 'medium') === priority ? ' selected' : ''}>${esc(wbPriorityLabel(priority))}</option>`).join('')}
+      </select></label>
+      <label class="field">截止时间（UTC+8）<input type="datetime-local" name="due_at" value="${esc(isoToShanghaiInput(item.due_at))}" /></label>
+      <label class="field">标签（逗号分隔，最多 8 个）<input name="labels" value="${esc((item.labels || []).join(', '))}" /></label>`
+    : '';
+  const editForm = writable
+    ? `<form id="wb-detail-form" class="form-grid" data-wb-item="${esc(item.id)}" data-wb-ver="${item.version}">
+        <label class="field" style="grid-column:1/-1">内容（≤4 KB）<textarea name="text" required>${esc(item.text)}</textarea></label>
+        <label class="field">负责人<input name="assignee" value="${esc(item.assignee_id || '')}" placeholder="bob.trae" /></label>
+        <label class="field">状态<select name="status">${wbStatusOptions(item)}</select></label>
+        ${trackingFields}
+        <button class="btn primary" type="submit">保存修改</button>
+      </form>`
+    : '<div class="draft-note">房间只读，不能修改事项。</div>';
+  const commentForm = writable
+    ? `<form id="wb-comment-form" class="wb-comment-form" data-wb-item="${esc(item.id)}">
+        <textarea id="wb-detail-comment" name="body" required placeholder="补充进展、说明阻塞原因或补充上下文"></textarea>
+        <button class="btn primary small" type="submit">发表评论</button>
+      </form>`
+    : '<div class="draft-note">房间只读，不能追加评论。</div>';
+  const commentList = comments.length
+    ? comments.map((comment) => `<div class="wb-comment">
+        <div class="wb-comment-head"><strong>${esc(comment.author_id)}</strong><span>${esc(fmtDateTime(comment.created_at))}</span></div>
+        <div class="wb-comment-body">${esc(comment.body)}</div>
+      </div>`).join('')
+    : '<div class="empty small">暂无评论。</div>';
+  const revisionList = revisions.length
+    ? revisions.slice().reverse().map((revision, index, list) => {
+        const previous = list[index + 1] || null;
+        return `<div class="wb-history-item">
+          <div><span class="pill">v${revision.version}</span> <strong>${esc(revision.edited_by)}</strong> <span class="muted">${esc(fmtDateTime(revision.edited_at))}</span></div>
+          <div class="wb-history-diff">${esc(revisionDiff(previous, revision, item.kind))}</div>
+        </div>`;
+      }).join('')
+    : '<div class="empty small">暂无变更记录。</div>';
+  return `<div class="card wb-detail">
+    <div class="row between wb-detail-head">
+      <div>
+        <h3>${esc(wbKindLabel(item.kind))}详情 <span class="pill draft">草稿</span></h3>
+        <div class="meta">${esc(item.id)} · v${item.version} · 作者 ${esc(item.author_id)} · 更新 ${esc(fmtDateTime(item.updated_at))}</div>
+      </div>
+      <button class="btn small" type="button" id="wb-detail-close">收起</button>
+    </div>
+    ${editForm}
+    <div class="wb-subsection">
+      <h3>评论（${comments.length}）</h3>
+      <div class="wb-comments">${commentList}</div>
+      ${commentForm}
+    </div>
+    <div class="wb-subsection">
+      <h3>变更历史</h3>
+      <div class="wb-history">${revisionList}</div>
+    </div>
+  </div>`;
+}
+
+function renderWhiteboard() {
+  const isBoard = state.whiteboardView === 'board';
+  return `
+    <div class="card">
+      <div class="row between wb-head">
+        <div>
+          <h3>协作白板 / 事项看板</h3>
+          <div class="draft-note">白板是结构化草稿：房间内成员可协作编辑，不算结论、不算授权；定下来要发 decision 或发布到公告栏。</div>
+        </div>
+        <div class="wb-view-switch">
+          <button class="btn small ${isBoard ? '' : 'primary'}" type="button" data-wb-view="notes">白板</button>
+          <button class="btn small ${isBoard ? 'primary' : ''}" type="button" data-wb-view="board">看板</button>
+        </div>
+      </div>
+      <div id="wb-toolbar-host">${isBoard ? renderWhiteboardFilters() : ''}</div>
+      <div id="wb-view-host">${renderWhiteboardView()}</div>
+    </div>
+    ${renderWhiteboardCreateForm()}
+    <div id="wb-detail-host">${renderWhiteboardDetail()}</div>`;
 }
 
 function renderBulletin() {
@@ -779,7 +1217,7 @@ function renderBulletin() {
             .join('');
           return `<div class="card">
             <div class="row between"><h3>${esc(a.summary)}</h3><span class="pill">${esc(a.kind)}</span></div>
-            <div class="meta">发布者 ${esc(a.publisher_id)} · ${esc(a.created_at)} · ${esc(a.id)}${a.supersedes ? ` · 替代 ${esc(a.supersedes)}` : ''}</div>
+            <div class="meta">发布者 ${esc(a.publisher_id)} · ${esc(fmtDateTime(a.created_at))} · ${esc(a.id)}${a.supersedes ? ` · 替代 ${esc(a.supersedes)}` : ''}</div>
             ${files}
           </div>`;
         })
@@ -806,8 +1244,8 @@ function renderApprovals() {
           (a) => `<div class="card">
             <div class="row between"><h3>${esc(a.action)} → ${esc(a.target_system)}</h3><span class="pill ${a.status === 'approved' ? 'open' : a.status === 'pending' ? 'warn' : 'danger'}">${esc(a.status)}</span></div>
             <div class="msg-body">${esc(a.summary)}</div>
-            <div class="meta">发起 ${esc(a.requester_id)} · 风险 ${esc(a.risk)} · digest <code>${esc(a.digest)}</code> · 过期 ${esc(a.expires_at)}</div>
-            ${a.approver_id ? `<div class="meta">审批人 ${esc(a.approver_id)} · ${esc(a.decided_at)} · 理由：${esc(a.reason || '—')}</div>` : ''}
+            <div class="meta">发起 ${esc(a.requester_id)} · 风险 ${esc(a.risk)} · digest <code>${esc(a.digest)}</code> · 过期 ${esc(fmtDateTime(a.expires_at))}</div>
+            ${a.approver_id ? `<div class="meta">审批人 ${esc(a.approver_id)} · ${esc(fmtDateTime(a.decided_at))} · 理由：${esc(a.reason || '—')}</div>` : ''}
             ${a.status === 'pending' && isHuman() ? `<div class="row" style="margin-top:8px"><button class="btn small primary" data-approve="${esc(a.id)}">批准</button><button class="btn small danger" data-reject="${esc(a.id)}">驳回</button></div>` : ''}
           </div>`
         )
@@ -837,6 +1275,173 @@ function renderRoom() {
   else if (state.tab === 'bulletin') body = renderBulletin();
   else if (state.tab === 'approvals') body = renderApprovals();
   return `${topbar()}${roomHeader()}${body}`;
+}
+
+function bindWhiteboardToolbar() {
+  document.querySelectorAll('[data-wb-view]').forEach((btn) => btn.addEventListener('click', () => {
+    const nextView = btn.dataset.wbView === 'board' ? 'board' : 'notes';
+    if (state.whiteboardView === nextView) return;
+    state.whiteboardView = nextView;
+    saveWhiteboardUi();
+    render();
+  }));
+  const refresh = $('#wb-refresh');
+  if (refresh) refresh.addEventListener('click', async () => {
+    try {
+      await loadWhiteboardData();
+      rerenderWhiteboardView();
+      rerenderWhiteboardDetailPreservingComment();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  document.querySelectorAll('[data-wb-filter]').forEach((field) => {
+    const key = field.dataset.wbFilter;
+    const handler = () => {
+      if (field.type === 'checkbox') state.whiteboardFilters[key] = field.checked;
+      else state.whiteboardFilters[key] = field.value;
+      saveWhiteboardUi();
+      rerenderWhiteboardView();
+    };
+    field.addEventListener(field.tagName === 'SELECT' || field.type === 'checkbox' ? 'change' : 'input', handler);
+  });
+}
+
+function bindWhiteboardView() {
+  const host = $('#wb-view-host');
+  if (!host) return;
+  host.querySelectorAll('[data-wb-open]').forEach((el) => el.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, select, input, textarea, a')) return;
+    void openWhiteboardDetail(el.dataset.wbOpen);
+  }));
+  host.querySelectorAll('[data-wb-status-select]').forEach((select) => select.addEventListener('change', async (ev) => {
+    ev.stopPropagation();
+    await patchWhiteboardItem(select.dataset.wbStatusSelect, Number(select.dataset.wbVersion), { status: select.value });
+  }));
+  host.querySelectorAll('.wb-card[draggable="true"]').forEach((card) => {
+    card.addEventListener('dragstart', (ev) => {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', JSON.stringify({ id: card.dataset.wbCard, version: Number(card.dataset.wbVersion) }));
+      card.classList.add('dragging');
+    });
+    card.addEventListener('dragend', () => card.classList.remove('dragging'));
+  });
+  host.querySelectorAll('.wb-column[data-wb-column]').forEach((column) => {
+    column.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'move';
+      column.classList.add('drag-over');
+    });
+    column.addEventListener('dragleave', (ev) => {
+      if (!column.contains(ev.relatedTarget)) column.classList.remove('drag-over');
+    });
+    column.addEventListener('drop', async (ev) => {
+      ev.preventDefault();
+      column.classList.remove('drag-over');
+      let data = null;
+      try {
+        data = JSON.parse(ev.dataTransfer.getData('text/plain'));
+      } catch {
+        return;
+      }
+      if (!data?.id || !data?.version) return;
+      const status = column.dataset.wbColumn;
+      const item = state.whiteboard.find((entry) => entry.id === data.id);
+      if (!item || item.status === status) return;
+      await patchWhiteboardItem(data.id, Number(data.version), { status });
+    });
+  });
+}
+
+function bindWhiteboardCreateForm() {
+  const form = $('#wb-form');
+  if (!form) return;
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const kind = state.whiteboardView === 'board' ? 'todo' : String(fd.get('kind') || 'note');
+    const payload = { kind, text: String(fd.get('text') || '').trim() };
+    const assignee = String(fd.get('assignee') || '').trim();
+    if (assignee) payload.assignee = assignee;
+    if (kind === 'todo') {
+      payload.priority = String(fd.get('priority') || 'medium');
+      const dueRaw = String(fd.get('due_at') || '').trim();
+      if (dueRaw) {
+        const dueAt = shanghaiInputToIso(dueRaw);
+        if (!dueAt) return toast('截止时间格式无效', true);
+        payload.due_at = dueAt;
+      }
+      payload.labels = parseLabelsInput(fd.get('labels'));
+    }
+    try {
+      await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/whiteboard`, payload);
+      form.reset();
+      await loadWhiteboardData();
+      rerenderWhiteboardView();
+      toast(kind === 'todo' ? '事项已创建' : '已贴到白板');
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+}
+
+function bindWhiteboardDetail() {
+  const close = $('#wb-detail-close');
+  if (close) close.addEventListener('click', () => {
+    state.whiteboardDetailId = null;
+    state.whiteboardDetail = null;
+    rerenderWhiteboardDetail();
+  });
+  const detailForm = $('#wb-detail-form');
+  if (detailForm) detailForm.addEventListener('input', () => {
+    detailForm.dataset.wbDirty = '1';
+  });
+  if (detailForm) detailForm.addEventListener('change', () => {
+    detailForm.dataset.wbDirty = '1';
+  });
+  if (detailForm) detailForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const item = state.whiteboardDetail?.item;
+    if (!item) return;
+    const fd = new FormData(detailForm);
+    const payload = {
+      text: String(fd.get('text') || '').trim(),
+      status: String(fd.get('status') || item.status),
+      assignee: String(fd.get('assignee') || '').trim() || null
+    };
+    if (item.kind === 'todo') {
+      payload.priority = String(fd.get('priority') || 'medium');
+      const dueRaw = String(fd.get('due_at') || '').trim();
+      if (dueRaw) {
+        const dueAt = shanghaiInputToIso(dueRaw);
+        if (!dueAt) return toast('截止时间格式无效', true);
+        payload.due_at = dueAt;
+      } else {
+        payload.due_at = null;
+      }
+      payload.labels = parseLabelsInput(fd.get('labels'));
+    }
+    const expectedVersion = Number(detailForm.dataset.wbVer || item.version);
+    await patchWhiteboardItem(item.id, expectedVersion, payload);
+  });
+  const commentForm = $('#wb-comment-form');
+  if (commentForm) commentForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const item = state.whiteboardDetail?.item;
+    if (!item) return;
+    const fd = new FormData(commentForm);
+    const body = String(fd.get('body') || '').trim();
+    if (!body) return;
+    try {
+      await api('POST', `/api/whiteboard/${encodeURIComponent(item.id)}/comments`, { body });
+      await loadWhiteboardData();
+      rerenderWhiteboardView();
+      rerenderWhiteboardDetail();
+      toast('评论已添加');
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
 }
 
 function bindRoom() {
@@ -885,49 +1490,10 @@ function bindRoom() {
     });
   }
   if (state.tab === 'whiteboard') {
-    const form = $('#wb-form');
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      const fd = new FormData(form);
-      const payload = { kind: fd.get('kind'), text: fd.get('text') };
-      const assignee = String(fd.get('assignee') || '').trim();
-      if (assignee) payload.assignee = assignee;
-      try {
-        await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/whiteboard`, payload);
-        form.reset();
-        await loadRoomTab();
-      } catch (error) {
-        toast(error.message, true);
-      }
-    });
-    document.querySelectorAll('[data-wb-done]').forEach((btn) => btn.addEventListener('click', async () => {
-      try {
-        await api('PATCH', `/api/whiteboard/${encodeURIComponent(btn.dataset.wbDone)}`, { expected_version: Number(btn.dataset.ver), status: 'done' });
-        await loadRoomTab();
-      } catch (error) {
-        toast(error.message + (error.details?.latest ? `（最新版本 v${error.details.latest.version}，请刷新）` : ''), true);
-      }
-    }));
-    document.querySelectorAll('[data-wb-drop]').forEach((btn) => btn.addEventListener('click', async () => {
-      if (!confirm('标记作废？')) return;
-      try {
-        await api('PATCH', `/api/whiteboard/${encodeURIComponent(btn.dataset.wbDrop)}`, { expected_version: Number(btn.dataset.ver), status: 'dropped' });
-        await loadRoomTab();
-      } catch (error) {
-        toast(error.message, true);
-      }
-    }));
-    document.querySelectorAll('[data-wb-edit]').forEach((btn) => btn.addEventListener('click', async () => {
-      const item = state.whiteboard.find((w) => w.id === btn.dataset.wbEdit);
-      const text = prompt('修改白板文字（≤4 KB）', item?.text || '');
-      if (!text) return;
-      try {
-        await api('PATCH', `/api/whiteboard/${encodeURIComponent(btn.dataset.wbEdit)}`, { expected_version: Number(btn.dataset.ver), text });
-        await loadRoomTab();
-      } catch (error) {
-        toast(error.message, true);
-      }
-    }));
+    bindWhiteboardToolbar();
+    bindWhiteboardView();
+    bindWhiteboardCreateForm();
+    bindWhiteboardDetail();
   }
   if (state.tab === 'bulletin') {
     const form = $('#art-form');
