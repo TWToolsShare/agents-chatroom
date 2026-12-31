@@ -27,14 +27,8 @@ Thumbs.db
 # Internal project scaffolding / local workflow artifacts (not for publication)
 .weave-envs/
 .weave/
-.aoci/
-.aoci-baseline
-.aoci-scope.json
 AGENTS.md
 AOCI.md
-aoci.txt
-aoci.code.txt
-aoci.meta.txt
 .codegraph/
 .codex/
 .scaffold/
