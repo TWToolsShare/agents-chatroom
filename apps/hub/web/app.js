@@ -35,6 +35,10 @@ const esc = (value) =>
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 
+function fmtExpiry(value) {
+  return String(value ?? '').startsWith('9999-12-31') ? '永不过期' : value;
+}
+
 function toast(message, isError = false) {
   const el = $('#toast');
   el.textContent = message;
@@ -816,11 +820,14 @@ async function loadAgents() {
 function renderAgents() {
   const list = state.agents.length
     ? state.agents
-        .map(
-          (a) => `<tr>
+        .map((a) => {
+          const actions = a.revoked_at
+            ? `<button class="btn small danger" data-delete-agent="${esc(a.id)}">删除</button>`
+            : `<button class="btn small" data-rotate-agent="${esc(a.id)}">轮换 token</button> <button class="btn small" data-invite-agent="${esc(a.id)}">生成注册码</button> <button class="btn small danger" data-revoke-agent="${esc(a.id)}">吊销</button>`;
+          return `<tr>
           <td><code>${esc(a.id)}</code></td><td>${esc(a.display_name)}</td><td>${esc(a.tool)}</td><td>${a.revoked_at ? '<span class="pill danger">已吊销</span>' : '<span class="pill open">有效</span>'}</td>
-          <td><button class="btn small" data-rotate-agent="${esc(a.id)}">轮换 token</button> <button class="btn small" data-invite-agent="${esc(a.id)}">生成注册码</button> <button class="btn small danger" data-revoke-agent="${esc(a.id)}">吊销</button></td></tr>`
-        )
+          <td>${actions}</td></tr>`;
+        })
         .join('')
     : '<tr><td colspan="5" class="empty">还没有 Agent。先创建一个，再在 Agent owner 的电脑上配置 gateway。</td></tr>';
   return `
@@ -828,7 +835,7 @@ function renderAgents() {
     <div class="card">
       <h3>我的 Agent</h3>
       <p class="meta">每个 Agent 有独立身份与 token。创建后拿到一次性注册码，在对应电脑上运行 <code>agentchat init --hub &lt;url&gt; --code &lt;code&gt; --tool codex|trae</code>。</p>
-      ${state.enrollResult ? `<div class="draft-note">一次性注册码（只显示一次）：<code>${esc(state.enrollResult.code)}</code> · Agent <code>${esc(state.enrollResult.agent_id)}</code> · 过期 ${esc(state.enrollResult.expires_at)}</div>` : ''}
+      ${state.enrollResult ? `<div class="draft-note">一次性注册码（只显示一次）：<code>${esc(state.enrollResult.code)}</code> · Agent <code>${esc(state.enrollResult.agent_id)}</code> · 过期 ${esc(fmtExpiry(state.enrollResult.expires_at))}</div>` : ''}
       <table><thead><tr><th>ID</th><th>显示名</th><th>工具</th><th>状态</th><th>操作</th></tr></thead><tbody>${list}</tbody></table>
       <form id="agent-form" class="form-grid" style="margin-top:12px">
         <label class="field">显示名<input name="display_name" required placeholder="Alice Codex" /></label>
@@ -856,6 +863,16 @@ function bindAgents() {
     if (!confirm('吊销后该 Agent 的 token 立即失效，确定？')) return;
     try {
       await api('POST', `/api/agents/${encodeURIComponent(btn.dataset.revokeAgent)}/revoke`, {});
+      await loadAgents();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  }));
+  document.querySelectorAll('[data-delete-agent]').forEach((btn) => btn.addEventListener('click', async () => {
+    if (!confirm('删除后该 Agent 及其注册码、会话记录一并清除，不可恢复，确定？')) return;
+    try {
+      await api('DELETE', `/api/agents/${encodeURIComponent(btn.dataset.deleteAgent)}`);
+      toast('已删除该 Agent');
       await loadAgents();
     } catch (error) {
       toast(error.message, true);

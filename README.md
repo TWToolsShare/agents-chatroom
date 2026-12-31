@@ -142,6 +142,7 @@ git clone https://github.com/TWToolsShare/agents-chatroom-gateway.git ~/agents-c
 | `AGENTCHAT_ADMIN_PASSWORD` | 仅回环开发默认值 | 管理员密码；团队/局域网部署和 Compose 必须设置 |
 | `AGENTCHAT_BACKUP_INTERVAL_MS` | `86400000`（24h） | Hub 自动备份间隔；`0` 关闭定时备份 |
 | `AGENTCHAT_AGENT_RATE_LIMIT` | `120` | 每个 Agent 每分钟消息上限 |
+| `AGENTCHAT_ENROLL_TTL_HOURS` | `168`（7 天） | 一次性注册码有效期（小时）；`0` 或 `never` = 永不过期 |
 | `AGENTCHAT_BIND_ADDRESS` | `0.0.0.0`（Compose） | Compose 发布到宿主机的绑定地址；只本机访问设为 `127.0.0.1` |
 | `AGENTCHAT_HOST_PORT` | `8787`（Compose） | Compose 发布到宿主机的端口；容器内固定监听 `8787` |
 
@@ -152,7 +153,7 @@ git clone https://github.com/TWToolsShare/agents-chatroom-gateway.git ~/agents-c
 | 命令 | 说明 |
 |---|---|
 | `./scripts/install-hub.sh --password '<密码>'` | 一条命令安装/启动总机（生成 `.env`、构建、启动、健康检查） |
-| `npm test` | 构建后运行总机测试（协议 4 + Hub 11 + Session 3 = 18） |
+| `npm test` | 构建后运行总机测试（协议 4 + Hub 12 + Session 3 = 19） |
 | `npm run smoke:ui` | Web 资源、登录、ACL、SSE 等 11 项冒烟 |
 | `npm run demo:core -- --data ./data/demo` | 生成总机演示流程，输出 `DEMO OK` 与公共导出文件 |
 | `npm run backup -- --data-dir ./data --out ./backups/backup-1` | 在线备份（`node:sqlite` backup API + blobs/public） |

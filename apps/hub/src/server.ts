@@ -8,6 +8,7 @@ import {
   authenticate,
   createAgent,
   createUser,
+  deleteRevokedAgent,
   enrollAgent,
   ensureAdmin,
   getAgent,
@@ -437,6 +438,13 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         const agent = getAgent(db, agentId);
         if (!agent) throw new HubError('NOT_FOUND', 'agent not found');
         if (agent.owner_id !== auth.user!.id) throw new HubError('FORBIDDEN', 'not your agent; agent token management is owner-only');
+        if (method === 'DELETE' && seg.length === 3) {
+          const deleted = deleteRevokedAgent(db, agentId);
+          if (deleted === 'not_revoked') throw new HubError('VALIDATION_ERROR', 'only revoked agents can be deleted');
+          recordAudit(db, { actor_id: auth.user!.id, action: 'agent_deleted', target: agentId });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
         if (method === 'POST' && seg[3] === 'revoke' && seg.length === 4) {
           revokeAgent(db, agentId);
           recordAudit(db, { actor_id: auth.user!.id, action: 'agent_revoked', target: agentId });

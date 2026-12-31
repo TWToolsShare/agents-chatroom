@@ -121,7 +121,7 @@ docker compose start hub
 ## 7. 验证与演示命令（总机仓库）
 
 ```bash
-npm test                 # 协议 4 + Hub 11 组 + Session 3 组 = 18 个测试
+npm test                 # 协议 4 + Hub 12 组 + Session 3 组 = 19 个测试
 npm run smoke:ui         # Web 资源/权限/登录/SSE/Agent 创建 11 项冒烟
 npm run demo:core -- --data ./data/demo   # 输出 DEMO OK 与 public 文件
 ```

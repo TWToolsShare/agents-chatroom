@@ -28,6 +28,7 @@ const openContexts: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   delete process.env.AGENTCHAT_AGENT_RATE_LIMIT;
+  delete process.env.AGENTCHAT_ENROLL_TTL_HOURS;
   resetRateLimits();
   while (openContexts.length) {
     const close = openContexts.pop()!;
@@ -248,6 +249,57 @@ describe('Hub core', () => {
     const revoke = await c.req('POST', `/api/agents/${agent2.data.agent.id}/revoke`, c.aliceToken, {});
     expect(revoke.status).toBe(200);
     expect((await c.req('GET', '/api/me', rotated.data.token)).status).toBe(401);
+  });
+
+  it('enroll code TTL defaults to 7 days, supports env override/never-expire, and revoked agents can be deleted', async () => {
+    const c = await bootstrap();
+    const created = await c.req('POST', '/api/agents', c.aliceToken, { display_name: 'TTL Agent', tool: 'other' });
+    expect(created.status).toBe(201);
+    const agentId = created.data.agent.id as string;
+    const defaultTtl = Date.parse(created.data.expires_at) - Date.now();
+    expect(defaultTtl).toBeGreaterThan(6.9 * 24 * 3600 * 1000);
+    expect(defaultTtl).toBeLessThanOrEqual(7 * 24 * 3600 * 1000 + 5000);
+
+    process.env.AGENTCHAT_ENROLL_TTL_HOURS = '2';
+    const invite2h = await c.req('POST', `/api/agents/${agentId}/invite`, c.aliceToken, {});
+    expect(invite2h.status).toBe(200);
+    const ttl2h = Date.parse(invite2h.data.expiresAt) - Date.now();
+    expect(ttl2h).toBeGreaterThan(1.9 * 3600 * 1000);
+    expect(ttl2h).toBeLessThanOrEqual(2 * 3600 * 1000 + 5000);
+
+    process.env.AGENTCHAT_ENROLL_TTL_HOURS = 'never';
+    const inviteNever = await c.req('POST', `/api/agents/${agentId}/invite`, c.aliceToken, {});
+    expect(inviteNever.status).toBe(200);
+    expect(inviteNever.data.expiresAt).toBe('9999-12-31T23:59:59.999Z');
+
+    process.env.AGENTCHAT_ENROLL_TTL_HOURS = '0';
+    const inviteZero = await c.req('POST', `/api/agents/${agentId}/invite`, c.aliceToken, {});
+    expect(inviteZero.data.expiresAt).toBe('9999-12-31T23:59:59.999Z');
+    delete process.env.AGENTCHAT_ENROLL_TTL_HOURS;
+
+    // non-revoked agents cannot be deleted
+    expect((await c.req('DELETE', `/api/agents/${agentId}`, c.aliceToken)).status).toBe(400);
+    // membership is soft-removed when the agent is deleted
+    expect((await c.req('POST', `/api/rooms/${c.roomId}/members`, c.aliceToken, { principal_id: agentId })).status).toBe(201);
+    expect((await c.req('POST', `/api/agents/${agentId}/revoke`, c.aliceToken, {})).status).toBe(200);
+
+    // non-owners (incl. admin) cannot delete
+    expect((await c.req('DELETE', `/api/agents/${agentId}`, c.bobToken)).status).toBe(403);
+    expect((await c.req('DELETE', `/api/agents/${agentId}`, c.adminToken)).status).toBe(403);
+
+    const deleted = await c.req('DELETE', `/api/agents/${agentId}`, c.aliceToken);
+    expect(deleted.status).toBe(200);
+    expect(deleted.data.ok).toBe(true);
+    const list = await c.req('GET', '/api/agents', c.aliceToken);
+    expect(list.data.agents.some((a: any) => a.id === agentId)).toBe(false);
+    const roomInfo = await c.req('GET', `/api/rooms/${c.roomId}`, c.aliceToken);
+    expect(roomInfo.data.members.some((m: any) => m.principal_id === agentId)).toBe(false);
+    expect((await c.req('DELETE', `/api/agents/${agentId}`, c.aliceToken)).status).toBe(404);
+
+    // id is reusable after deletion
+    const again = await c.req('POST', '/api/agents', c.aliceToken, { display_name: 'TTL Agent', tool: 'other' });
+    expect(again.status).toBe(201);
+    expect(again.data.agent.id).toBe(agentId);
   });
 
   it('implements whiteboard permissions, optimistic versioning, limits, and decision separation', async () => {

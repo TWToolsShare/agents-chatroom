@@ -17,7 +17,7 @@ npm run demo:core -- --data ./data/demo
 
 | 命令 | 结果 |
 |---|---|
-| `npm test` | **18/18 通过**：协议 4、Hub 11、Session 3 |
+| `npm test` | **19/19 通过**：协议 4、Hub 12、Session 3 |
 | `npm run smoke:ui` | **11/11 通过**：静态资源、登录、用户/Agent 创建、未登录 401、SSE ready 等 |
 | `npm run demo:core -- --data ./data/demo` | 输出 `DEMO OK`，生成 `brief.md`、`whiteboard.md`、`bulletin/decisions.md` 等公共导出 |
 | `npm run backup` / `npm run restore` | 在线备份与恢复成功；恢复后数据一致 |
@@ -40,11 +40,11 @@ npm run demo:core -- --data ./data/demo
 
 ### 独立复核（2026-12-30，拆分前）
 
-实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。Session/归档/管理员改密专项新增 3 组测试；拆分后总机仓库 18/18、网关仓库 6/6 通过。
+实现完成后进行了多轮独立只读复审（隔离副本中重跑测试与专项探针）：首轮发现的权限/过期/SSE/审计等问题、后续发现的管理员接管 Agent、moderator 残留权限、审批事件泄露、SSE 房间隔离与跨房间幂等键等问题均已修复；最终复审通过（17/17 tests、A1–A9 9/9、专项探针全部通过）。Session/归档/管理员改密专项新增 3 组测试；拆分后总机仓库 19/19（含注册码 TTL 与吊销 Agent 删除测试）、网关仓库 6/6 通过。
 
 ## 双仓库拆分验证（2026-12-31）
 
-- 总机仓库：删掉网关源码/脚本、`/setup/` 分发、esbuild 与 MCP SDK 依赖后，`npm test` 18/18、`npm run smoke:ui` 11/11、`npm run demo:core` 输出 `DEMO OK`、`docker build` 通过，镜像内无 `/setup/` 产物。
+- 总机仓库：删掉网关源码/脚本、`/setup/` 分发、esbuild 与 MCP SDK 依赖后，`npm test` 19/19、`npm run smoke:ui` 11/11、`npm run demo:core` 输出 `DEMO OK`、`docker build` 通过，镜像内无 `/setup/` 产物。
 - 网关仓库：`npm ci && npm test` 6/6（stub Hub），`install.sh` 支持仓库内运行与 curl 自举 clone 两种入口。
 - 测试环境 `172.30.16.110:8787` 按干净总机仓库重部署：`/health` ok、`protocol: 0.2.0`、`/setup/install.sh` 返回 404、既有账号/房间/消息数据保留。
 - 空白临时目录验证：`git clone agents-chatroom-gateway` + `./install.sh --hub <测试总机> --code <临时注册码> --tool codex` → `✅ 接入完成`、`doctor ok:true`；`curl -fsSL <raw install.sh> | bash -s -- ...` 同样通过（临时 Agent 测完吊销）。

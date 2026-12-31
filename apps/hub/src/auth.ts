@@ -12,6 +12,20 @@ export interface AuthContext {
 const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 const AGENT_ID_RE = /^[a-zA-Z0-9_-]{1,32}\.[a-z0-9_-]{1,32}$/;
 
+export const DEFAULT_ENROLL_TTL_HOURS = 168;
+export const NEVER_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
+
+export function enrollTtlHours(): number {
+  const raw = String(process.env.AGENTCHAT_ENROLL_TTL_HOURS ?? '')
+    .trim()
+    .toLowerCase();
+  if (!raw) return DEFAULT_ENROLL_TTL_HOURS;
+  if (raw === 'never' || raw === '0') return 0;
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours <= 0) return DEFAULT_ENROLL_TTL_HOURS;
+  return hours;
+}
+
 export function ensureAdmin(db: DatabaseSync, username: string, password: string, displayName = 'Admin'): User {
   const existing = db.prepare('SELECT * FROM users WHERE username = ?').get(username) as Row | undefined;
   if (existing) return mapUser(existing);
@@ -134,7 +148,8 @@ export function createAgent(
 export function issueInvite(db: DatabaseSync, agentId: string): { code: string; expiresAt: string } {
   const code = randomToken(24);
   const createdAt = nowIso();
-  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24).toISOString();
+  const ttlHours = enrollTtlHours();
+  const expiresAt = ttlHours === 0 ? NEVER_EXPIRES_AT : new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString();
   db.prepare('INSERT INTO agent_invites (code_hash, agent_id, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, NULL)').run(
     sha256Hex(code),
     agentId,
@@ -174,6 +189,30 @@ export function rotateAgentToken(db: DatabaseSync, agentId: string): { token: st
 export function revokeAgent(db: DatabaseSync, agentId: string): boolean {
   const result = db.prepare('UPDATE agents SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?').run(nowIso(), agentId);
   return Number(result.changes) > 0;
+}
+
+export function deleteRevokedAgent(db: DatabaseSync, agentId: string): 'deleted' | 'not_found' | 'not_revoked' {
+  const row = db.prepare('SELECT id, revoked_at FROM agents WHERE id = ?').get(agentId) as Row | undefined;
+  if (!row) return 'not_found';
+  if (!row.revoked_at) return 'not_revoked';
+  const now = nowIso();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM agent_session_cursors WHERE session_id IN (SELECT id FROM agent_sessions WHERE agent_id = ?)').run(agentId);
+    db.prepare('DELETE FROM agent_sessions WHERE agent_id = ?').run(agentId);
+    db.prepare('DELETE FROM agent_invites WHERE agent_id = ?').run(agentId);
+    db.prepare('UPDATE room_members SET removed_at = COALESCE(removed_at, ?) WHERE principal_id = ? AND principal_type = ?').run(now, agentId, 'agent');
+    db.prepare('DELETE FROM agents WHERE id = ?').run(agentId);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
+  return 'deleted';
 }
 
 export function listAgentsForOwner(db: DatabaseSync, ownerId: string): Agent[] {
