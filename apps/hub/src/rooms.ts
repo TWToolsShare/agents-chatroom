@@ -17,7 +17,10 @@ import { HubError } from './errors.js';
 import type { HubDb } from './db.js';
 import { endActiveSessionsForAgentRoom, endActiveSessionsForRoom, getSessionCursor, inheritedSessionCursor, requireAgentSession, requireRoomSessionForAgent, setSessionCursor } from './sessions.js';
 import { getWhiteboardSummary } from './whiteboard.js';
+import { assertRoomOpen, assertRoomWritable } from './room-guard.js';
 import { clampLimit, newId, nowIso, parseJson, Row, writeTextFile } from './util.js';
+
+export { assertRoomOpen } from './room-guard.js';
 
 const rateBuckets = new Map<string, number[]>();
 
@@ -55,7 +58,11 @@ export function mapRoom(row: Row): Room {
     policy_json: String(row.policy_json ?? '{}'),
     created_at: String(row.created_at),
     closed_at: row.closed_at ? String(row.closed_at) : null,
-    archived_at: row.archived_at ? String(row.archived_at) : null
+    archived_at: row.archived_at ? String(row.archived_at) : null,
+    paused: Boolean(row.paused_at),
+    paused_at: row.paused_at ? String(row.paused_at) : null,
+    paused_by: row.paused_by ? String(row.paused_by) : null,
+    pause_reason: row.pause_reason ? String(row.pause_reason) : null
   };
 }
 
@@ -151,11 +158,6 @@ export function canViewEvent(db: DatabaseSync, roomId: string, principalId: stri
 
 function demoteOtherModerators(db: DatabaseSync, roomId: string, keepPrincipalId: string): void {
   db.prepare("UPDATE room_members SET role = 'member' WHERE room_id = ? AND role = 'moderator' AND principal_id != ?").run(roomId, keepPrincipalId);
-}
-
-export function assertRoomOpen(room: Room): void {
-  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived (read-only)');
-  if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed (read-only)');
 }
 
 export function listMembers(db: DatabaseSync, roomId: string): RoomMember[] {
@@ -283,7 +285,7 @@ export function closeRoom(db: DatabaseSync, roomId: string, actorId: string): Ro
   if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
   if (room.status === 'closed') return room;
   const now = nowIso();
-  db.prepare('UPDATE rooms SET status = ?, closed_at = ? WHERE id = ?').run('closed', now, roomId);
+  db.prepare('UPDATE rooms SET status = ?, closed_at = ?, paused_at = NULL, paused_by = NULL, pause_reason = NULL WHERE id = ?').run('closed', now, roomId);
   recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_closed', target: roomId });
   return getRoomOrThrow(db, roomId);
 }
@@ -293,7 +295,7 @@ export function reopenRoom(db: DatabaseSync, roomId: string, actorId: string): R
   if (room.owner_id !== actorId) throw new HubError('FORBIDDEN', 'only owner may reopen the room');
   if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
   if (room.status === 'open') return room;
-  db.prepare('UPDATE rooms SET status = ?, closed_at = NULL WHERE id = ?').run('open', roomId);
+  db.prepare('UPDATE rooms SET status = ?, closed_at = NULL, paused_at = NULL, paused_by = NULL, pause_reason = NULL WHERE id = ?').run('open', roomId);
   recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_reopened', target: roomId });
   return getRoomOrThrow(db, roomId);
 }
@@ -305,7 +307,7 @@ export function archiveRoom(db: DatabaseSync, roomId: string, actorId: string): 
   const now = nowIso();
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare("UPDATE rooms SET status = 'archived', archived_at = COALESCE(archived_at, ?), closed_at = COALESCE(closed_at, ?) WHERE id = ?").run(now, now, roomId);
+    db.prepare("UPDATE rooms SET status = 'archived', archived_at = COALESCE(archived_at, ?), closed_at = COALESCE(closed_at, ?), paused_at = NULL, paused_by = NULL, pause_reason = NULL WHERE id = ?").run(now, now, roomId);
     endActiveSessionsForRoom(db, roomId);
     db.exec('COMMIT');
   } catch (error) {
@@ -317,6 +319,32 @@ export function archiveRoom(db: DatabaseSync, roomId: string, actorId: string): 
     throw error;
   }
   recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_archived', target: roomId, detail: { sessions_ended: true } });
+  return getRoomOrThrow(db, roomId);
+}
+
+export function pauseRoom(db: DatabaseSync, roomId: string, actorId: string, raw: { reason?: string } = {}): Room {
+  const room = getRoomOrThrow(db, roomId);
+  if (principalKind(db, actorId) !== 'human' || !isModeratorOrOwner(db, roomId, actorId)) {
+    throw new HubError('FORBIDDEN', 'only human owner/moderator may pause the room');
+  }
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
+  if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed');
+  if (room.paused_at) return room;
+  const reason = typeof raw.reason === 'string' ? raw.reason.trim().slice(0, 500) : '';
+  db.prepare('UPDATE rooms SET paused_at = ?, paused_by = ?, pause_reason = ? WHERE id = ?').run(nowIso(), actorId, reason || null, roomId);
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_paused', target: roomId, detail: { reason: reason || null } });
+  return getRoomOrThrow(db, roomId);
+}
+
+export function resumeRoom(db: DatabaseSync, roomId: string, actorId: string): Room {
+  const room = getRoomOrThrow(db, roomId);
+  if (principalKind(db, actorId) !== 'human' || !isModeratorOrOwner(db, roomId, actorId)) {
+    throw new HubError('FORBIDDEN', 'only human owner/moderator may resume the room');
+  }
+  if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
+  if (!room.paused_at) return room;
+  db.prepare('UPDATE rooms SET paused_at = NULL, paused_by = NULL, pause_reason = NULL WHERE id = ?').run(roomId);
+  recordAudit(db, { room_id: roomId, actor_id: actorId, action: 'room_resumed', target: roomId });
   return getRoomOrThrow(db, roomId);
 }
 
@@ -341,12 +369,21 @@ export function createEvent(db: DatabaseSync, roomId: string, type: string, acto
 export function getThreadMessages(
   db: DatabaseSync,
   roomId: string,
-  options: { thread?: string | null; after?: number; limit?: number }
+  options: { thread?: string | null; after?: number; limit?: number; latest?: boolean }
 ): Message[] {
   const after = Number.isFinite(Number(options.after)) ? Number(options.after) : 0;
   const limit = clampLimit(options.limit, 100, 500);
   let rows: Row[];
-  if (options.thread) {
+  if (options.latest && after === 0) {
+    if (options.thread) {
+      rows = db
+        .prepare('SELECT * FROM messages WHERE room_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT ?')
+        .all(roomId, options.thread, limit) as Row[];
+    } else {
+      rows = db.prepare('SELECT * FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT ?').all(roomId, limit) as Row[];
+    }
+    rows = rows.reverse();
+  } else if (options.thread) {
     rows = db
       .prepare('SELECT * FROM messages WHERE room_id = ? AND thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
       .all(roomId, options.thread, after, limit) as Row[];
@@ -392,7 +429,7 @@ export function sendMessage(
   if (existing) {
     return { message: mapMessage(existing), idempotent: true, closed_asks: [] };
   }
-  assertRoomOpen(room);
+  assertRoomWritable(db, room, input.senderId);
   const to = value.to ?? [];
   for (const target of to) {
     if (!principalKind(db, target)) throw new HubError('VALIDATION_ERROR', `unknown recipient: ${target}`);
@@ -552,7 +589,7 @@ function latestEventSeq(db: DatabaseSync, roomId: string): number {
   return Number(row.m);
 }
 
-function computeInbox(db: DatabaseSync, roomId: string, principalId: string, cursor: number): { latest_seq: number; items: Message[]; thread_set: Set<string> } {
+export function computeInbox(db: DatabaseSync, roomId: string, principalId: string, cursor: number): { latest_seq: number; items: Message[]; thread_set: Set<string> } {
   const all = db.prepare('SELECT * FROM messages WHERE room_id = ? ORDER BY seq ASC').all(roomId) as Row[];
   const latestSeq = latestEventSeq(db, roomId);
   const threadSet = new Set<string>();

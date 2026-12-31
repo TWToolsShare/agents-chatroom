@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Approval, ApprovalStatus } from '@agents-chatroom/protocol';
 import { ApprovalDecisionInputSchema, ApprovalRequestInputSchema, LIMITS } from '@agents-chatroom/protocol';
 import { recordAudit } from './audit.js';
-import { getRoomOrThrow, isApprover, assertMember, assertRoomOpen } from './rooms.js';
+import { getRoomOrThrow, isApprover, assertMember } from './rooms.js';
+import { assertRoomOpen, assertRoomWritable } from './room-guard.js';
 import { HubError } from './errors.js';
 import type { HubDb } from './db.js';
 import { newId, nowIso, parseJson, Row } from './util.js';
@@ -45,7 +46,7 @@ export function createApproval(hub: HubDb, input: { roomId: string; requesterId:
   const value = parsed.data;
   const room = getRoomOrThrow(hub.db, input.roomId);
   assertMember(hub.db, input.roomId, input.requesterId);
-  assertRoomOpen(room);
+  assertRoomWritable(hub.db, room, input.requesterId);
   if (value.artifact_ids?.length) {
     for (const artifactId of value.artifact_ids) {
       const artifact = hub.db.prepare('SELECT id, room_id FROM artifacts WHERE id = ?').get(artifactId) as Row | undefined;

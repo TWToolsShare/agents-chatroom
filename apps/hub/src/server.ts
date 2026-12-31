@@ -27,11 +27,14 @@ import { backupHub } from './backup.js';
 import { getArtifactFileContent, getArtifactBundle, getArtifact, listArtifacts, publishArtifact, writeDecisionsPublic } from './bulletin.js';
 import { openHubDb, type HubDb } from './db.js';
 import { HubError, isHubError } from './errors.js';
-import { archiveRoom, assertRoomOpen, getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isModeratorOrOwner, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
+import { archiveRoom, getRoomBrief, getRoomOrThrow, getRoom, getMembership, assertMember, listMembers, addMember, removeMember, updateMemberRole, closeRoom, reopenRoom, createRoom, sendMessage, getThreadMessages, inboxCheck, inboxAck, listRoomsFor, writeBriefPublic, resumeThread, isModeratorOrOwner, isApprover, getRoomMetaForAdmin, createEvent, canViewEvent } from './rooms.js';
+import { pauseRoom, resumeRoom } from './rooms.js';
+import { assertRoomWritable } from './room-guard.js';
+import { computeAttention } from './attention.js';
 import { bindAgentSession, endAgentSession, getAgentSession, listActiveSessionsForRoom, listAgentSessions, openAgentSession, requireAgentSession, requireRoomSessionForAgent } from './sessions.js';
 import { addWhiteboardItem, getWhiteboardItem, listWhiteboard, listWhiteboardRevisions, updateWhiteboardItem } from './whiteboard.js';
 import { checkApproval, createApproval, decideApproval, listApprovals } from './approvals.js';
-import { nowIso, normalizeFilename, nowIso as isoNow, parseJson, Row, sha256Hex } from './util.js';
+import { newId, nowIso, normalizeFilename, nowIso as isoNow, parseJson, randomToken, Row, sha256Hex } from './util.js';
 
 export interface HubServerOptions {
   dataDir: string;
@@ -151,9 +154,52 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
   const webDir = resolveWebDir();
   const sseClients = new Set<SseClient>();
 
+  const autoTurnGuard = (auth: AuthContext, method: string, url: URL): void => {
+    if (auth.scope !== 'auto_turn') return;
+    const pathname = url.pathname;
+    const scopeRoom = String(auth.scopeRoomId ?? '');
+    const deny = (): never => {
+      throw new HubError('FORBIDDEN', `auto-turn token cannot ${method} ${pathname}`);
+    };
+    let seg: string[];
+    try {
+      seg = pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+    } catch {
+      return deny();
+    }
+    if (method === 'GET') {
+      if (pathname === '/api/me' || pathname === '/api/sessions' || /^\/api\/sessions\/[^/]+$/.test(pathname)) return;
+      if (pathname === '/api/rooms') return;
+      if (seg[0] === 'api' && seg[1] === 'rooms' && seg[2] === scopeRoom) return;
+      if (seg[0] === 'api' && seg[1] === 'whiteboard' && seg[2]) {
+        const item = getWhiteboardItem(db, seg[2]);
+        if (item && item.room_id === scopeRoom) return;
+      }
+      if (seg[0] === 'api' && seg[1] === 'artifacts' && seg[2]) {
+        const artifact = getArtifact(db, seg[2]);
+        if (artifact && artifact.room_id === scopeRoom) return;
+      }
+      if (seg[0] === 'api' && seg[1] === 'approvals' && seg[2]) {
+        const approval = db.prepare('SELECT room_id FROM approvals WHERE id = ?').get(seg[2]) as Row | undefined;
+        if (approval && String(approval.room_id) === scopeRoom) return;
+      }
+      return deny();
+    }
+    if (method === 'POST') {
+      if (pathname === '/api/sessions' || /^\/api\/sessions\/[^/]+\/bind$/.test(pathname)) return;
+      if (seg[0] === 'api' && seg[1] === 'rooms' && seg[2] === scopeRoom) {
+        if (seg[3] === 'messages' && seg.length === 4) return;
+        if (seg[3] === 'inbox' && seg[4] === 'ack' && seg.length === 5) return;
+        if (seg[3] === 'approvals' && seg.length === 4) return;
+      }
+      return deny();
+    }
+    return deny();
+  };
   const authOrThrow = (req: IncomingMessage, url: URL): AuthContext => {
     const context = authenticate(db, bearerToken(req, url));
     if (!context) throw new HubError('UNAUTHORIZED', 'missing or invalid token');
+    autoTurnGuard(context, String(req.method || 'GET').toUpperCase(), url);
     return context;
   };
   const adminOrThrow = (auth: AuthContext): void => {
@@ -268,6 +314,45 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
       if (method === 'GET' && pathname === '/api/doctor') {
         const auth = authOrThrow(req, url);
         sendJson(res, 200, { ok: true, principal: auth.principal, rooms: listRoomsFor(db, auth.principal.id, auth.principal.type === 'agent' ? sid : null).map((r) => ({ id: r.id, title: r.title, status: r.status })), server_time: isoNow(), protocol: PROTOCOL_VERSION });
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/attention') {
+        const auth = authOrThrow(req, url);
+        if (auth.principal.type !== 'agent') throw new HubError('FORBIDDEN', 'attention feed is agent-only');
+        const roomId = url.searchParams.get('room') || undefined;
+        if (roomId && !getMembership(db, roomId, auth.principal.id)) throw new HubError('FORBIDDEN', 'not a member of this room');
+        sendJson(res, 200, computeAttention(db, auth.principal.id, { roomId }));
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/auto-turn-tokens') {
+        const auth = authOrThrow(req, url);
+        if (auth.principal.type !== 'agent' || !auth.agent || auth.scope === 'auto_turn') throw new HubError('FORBIDDEN', 'full agent token required');
+        const body = await readJson(req);
+        const roomId = String(body.room_id ?? '');
+        if (!roomId) throw new HubError('VALIDATION_ERROR', 'room_id required');
+        const room = getRoomOrThrow(db, roomId);
+        if (room.status === 'archived') throw new HubError('ROOM_ARCHIVED', 'room is archived');
+        if (room.status !== 'open') throw new HubError('ROOM_CLOSED', 'room is closed');
+        assertMember(db, roomId, auth.principal.id);
+        const active = db
+          .prepare("SELECT id FROM agent_sessions WHERE agent_id = ? AND room_id = ? AND status = 'active' LIMIT 1")
+          .get(auth.agent.id, roomId) as Row | undefined;
+        if (!active) throw new HubError('FORBIDDEN', 'agent has no active session in this room');
+        const ttlRaw = Number(body.expires_in_seconds ?? 300);
+        const ttl = Number.isFinite(ttlRaw) ? Math.min(3600, Math.max(1, Math.floor(ttlRaw))) : 300;
+        const token = randomToken(24);
+        const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+        db.prepare('DELETE FROM auto_turn_tokens WHERE expires_at < ? OR revoked_at IS NOT NULL').run(nowIso());
+        db.prepare('INSERT INTO auto_turn_tokens (id, agent_id, room_id, token_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)').run(
+          newId('att'),
+          auth.agent.id,
+          roomId,
+          sha256Hex(token),
+          nowIso(),
+          expiresAt
+        );
+        recordAudit(db, { room_id: roomId, actor_id: auth.principal.id, action: 'auto_turn_token_issued', target: roomId, detail: { expires_at: expiresAt, ttl_seconds: ttl } });
+        sendJson(res, 201, { token, room_id: roomId, expires_at: expiresAt });
         return;
       }
       if (method === 'GET' && pathname === '/api/events') {
@@ -473,11 +558,15 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         const auth = authOrThrow(req, url);
         if (auth.principal.type !== 'agent' || !auth.agent) throw new HubError('FORBIDDEN', 'agent token required');
         if (method === 'GET' && seg.length === 2) {
-          sendJson(res, 200, { sessions: listAgentSessions(db, auth.agent.id) });
+          const sessions = listAgentSessions(db, auth.agent.id);
+          sendJson(res, 200, { sessions: auth.scope === 'auto_turn' ? sessions.filter((s) => s.room_id === auth.scopeRoomId || s.room_id === null) : sessions });
           return;
         }
         if (method === 'POST' && seg.length === 2) {
           const body = await readJson(req);
+          if (auth.scope === 'auto_turn' && body.room !== undefined && String(body.room) !== auth.scopeRoomId) {
+            throw new HubError('FORBIDDEN', 'auto-turn token is scoped to one room');
+          }
           const session = openAgentSession(db, auth.agent.id, body);
           sendJson(res, 201, { session });
           return;
@@ -486,17 +575,26 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           const sessionId = decodeURIComponent(seg[2]!);
           const session = getAgentSession(db, sessionId);
           if (!session || session.agent_id !== auth.agent.id) throw new HubError('SESSION_NOT_FOUND', 'session not found');
+          if (auth.scope === 'auto_turn' && session.room_id && session.room_id !== auth.scopeRoomId) throw new HubError('FORBIDDEN', 'auto-turn token is scoped to one room');
           sendJson(res, 200, { session });
           return;
         }
         if (method === 'POST' && seg[3] === 'bind' && seg.length === 4) {
           const body = await readJson(req);
+          if (auth.scope === 'auto_turn' && String(body.room ?? '') !== auth.scopeRoomId) {
+            throw new HubError('FORBIDDEN', 'auto-turn token is scoped to one room');
+          }
           const session = bindAgentSession(db, auth.agent.id, decodeURIComponent(seg[2]!), body);
           sendJson(res, 200, { session });
           return;
         }
         if (method === 'POST' && seg[3] === 'end' && seg.length === 4) {
-          const session = endAgentSession(db, auth.agent.id, decodeURIComponent(seg[2]!));
+          const targetSessionId = decodeURIComponent(seg[2]!);
+          if (auth.scope === 'auto_turn') {
+            const target = getAgentSession(db, targetSessionId);
+            if (target && target.room_id && target.room_id !== auth.scopeRoomId) throw new HubError('FORBIDDEN', 'auto-turn token is scoped to one room');
+          }
+          const session = endAgentSession(db, auth.agent.id, targetSessionId);
           sendJson(res, 200, { session });
           return;
         }
@@ -505,7 +603,8 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
       if (seg[0] === 'api' && seg[1] === 'rooms') {
         const auth = authOrThrow(req, url);
         if (method === 'GET' && seg.length === 2) {
-          sendJson(res, 200, { rooms: listRoomsFor(db, auth.principal.id, auth.principal.type === 'agent' ? sid : null) });
+          const rooms = listRoomsFor(db, auth.principal.id, auth.principal.type === 'agent' ? sid : null);
+          sendJson(res, 200, { rooms: auth.scope === 'auto_turn' ? rooms.filter((r) => r.id === auth.scopeRoomId) : rooms });
           return;
         }
         if (method === 'POST' && seg.length === 2) {
@@ -564,6 +663,31 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           sendJson(res, 200, { room });
           return;
         }
+        if (seg[3] === 'pause' && method === 'POST' && seg.length === 4) {
+          humanOrThrow(auth);
+          roomMember(auth, roomId, sid);
+          const body = await readJson(req);
+          const before = getRoomOrThrow(db, roomId);
+          const room = pauseRoom(db, roomId, auth.principal.id, { reason: typeof body.reason === 'string' ? body.reason : undefined });
+          if (!before.paused_at && room.paused_at) {
+            createEvent(db, roomId, 'room_paused', auth.principal.id, { room_id: roomId, paused_by: auth.principal.id, reason: room.pause_reason }, undefined, sid);
+            broadcast(roomId, 'room_paused', { room_id: roomId, paused_by: auth.principal.id, reason: room.pause_reason });
+          }
+          sendJson(res, 200, { room });
+          return;
+        }
+        if (seg[3] === 'resume' && method === 'POST' && seg.length === 4) {
+          humanOrThrow(auth);
+          roomMember(auth, roomId, sid);
+          const before = getRoomOrThrow(db, roomId);
+          const room = resumeRoom(db, roomId, auth.principal.id);
+          if (before.paused_at && !room.paused_at) {
+            createEvent(db, roomId, 'room_resumed', auth.principal.id, { room_id: roomId }, undefined, sid);
+            broadcast(roomId, 'room_resumed', { room_id: roomId });
+          }
+          sendJson(res, 200, { room });
+          return;
+        }
         if (seg[3] === 'archive' && method === 'POST' && seg.length === 4) {
           roomMember(auth, roomId, sid);
           const room = archiveRoom(db, roomId, auth.principal.id);
@@ -596,12 +720,16 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
             roomMember(auth, roomId, sid);
             const limit = Number(url.searchParams.get('limit')) || 100;
             const after = Number(url.searchParams.get('after')) || 0;
-            sendJson(res, 200, { items: getThreadMessages(db, roomId, { thread: url.searchParams.get('thread'), after, limit }) });
+            const latest = url.searchParams.get('latest') === '1';
+            sendJson(res, 200, { items: getThreadMessages(db, roomId, { thread: url.searchParams.get('thread'), after, limit, latest }) });
             return;
           }
           if (method === 'POST') {
             roomMember(auth, roomId, sid);
             const body = await readJson(req);
+            if (auth.scope === 'auto_turn' && String(body.intent ?? '') === 'decision') {
+              throw new HubError('FORBIDDEN', 'auto-turn token cannot post decision');
+            }
             const result = sendMessage(hub, { roomId, senderId: auth.principal.id, raw: body, sessionId: sid });
             if (!result.idempotent) {
               broadcast(roomId, 'message', { message: result.message });
@@ -632,7 +760,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
           if (method === 'POST') {
             const room = getRoomOrThrow(db, roomId);
-            assertRoomOpen(room);
+            assertRoomWritable(db, room, auth.principal.id);
             const body = await readJson(req);
             const item = addWhiteboardItem(hub, { roomId, authorId: auth.principal.id, raw: body, sessionId: sid });
             createEvent(db, roomId, 'whiteboard_added', auth.principal.id, { item_id: item.id, kind: item.kind, status: item.status }, undefined, sid);
@@ -649,7 +777,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
           }
           if (method === 'POST') {
             const room = getRoomOrThrow(db, roomId);
-            assertRoomOpen(room);
+            assertRoomWritable(db, room, auth.principal.id);
             const body = await readJson(req);
             const artifact = publishArtifact(hub, { roomId, publisherId: auth.principal.id, raw: body, sessionId: sid });
             createEvent(db, roomId, 'artifact_published', auth.principal.id, { artifact_id: artifact.id, kind: artifact.kind, summary: artifact.summary }, artifact.created_at, sid);
@@ -712,7 +840,7 @@ export async function createHubServer(options: HubServerOptions): Promise<HubIns
         }
         if (method === 'PATCH') {
           const room = getRoomOrThrow(db, item.room_id);
-          assertRoomOpen(room);
+          assertRoomWritable(db, room, auth.principal.id);
           const body = await readJson(req);
           const updated = updateWhiteboardItem(hub, { itemId, actorId: auth.principal.id, raw: body, canGovern: isModeratorOrOwner(db, item.room_id, auth.principal.id), sessionId: sid });
           createEvent(db, item.room_id, 'whiteboard_updated', auth.principal.id, { item_id: updated.id, version: updated.version, status: updated.status }, undefined, sid);

@@ -23,6 +23,8 @@ const state = {
   sse: null,
   sseReady: false,
   refreshTimer: null,
+  chatTimer: null,
+  chatRefreshing: false,
   showCreateRoom: false
 };
 
@@ -45,6 +47,40 @@ function toast(message, isError = false) {
   el.className = `toast${isError ? ' error' : ''}`;
   window.clearTimeout(toast._timer);
   toast._timer = window.setTimeout(() => el.classList.add('hidden'), 4200);
+}
+
+const ROOM_TABS = ['brief', 'chat', 'whiteboard', 'bulletin', 'approvals'];
+
+function parseRoute() {
+  const raw = String(location.hash || '').replace(/^#\/?/, '');
+  if (!raw) return { view: 'rooms' };
+  const parts = raw
+    .split('/')
+    .filter(Boolean)
+    .map((part) => {
+      try {
+        return decodeURIComponent(part);
+      } catch {
+        return part;
+      }
+    });
+  if (parts[0] === 'rooms' && parts[1]) {
+    return { view: 'room', roomId: parts[1], tab: ROOM_TABS.includes(parts[2]) ? parts[2] : 'brief' };
+  }
+  if (parts[0] === 'agents' || parts[0] === 'admin') return { view: parts[0] };
+  return { view: 'rooms' };
+}
+
+function routeHash(view, roomId, tab) {
+  if (view === 'room' && roomId) return `#/rooms/${encodeURIComponent(roomId)}/${encodeURIComponent(tab || 'brief')}`;
+  if (view === 'agents') return '#/agents';
+  if (view === 'admin') return '#/admin';
+  return '#/';
+}
+
+function pushRoute(view, roomId, tab) {
+  const next = routeHash(view, roomId, tab);
+  if (location.hash !== next) history.pushState({}, '', next);
 }
 
 async function api(method, path, body) {
@@ -73,6 +109,7 @@ async function api(method, path, body) {
 }
 
 function logoutLocal() {
+  stopChatAutoRefresh();
   state.token = '';
   state.me = null;
   state.view = 'rooms';
@@ -83,8 +120,77 @@ function logoutLocal() {
     state.sse = null;
   }
   state.sseReady = false;
+  if (location.hash && location.hash !== '#/') history.replaceState({}, '', '#/');
   render();
 }
+
+function stopChatAutoRefresh() {
+  if (state.chatTimer) {
+    window.clearInterval(state.chatTimer);
+    state.chatTimer = null;
+  }
+}
+
+function startChatAutoRefresh() {
+  stopChatAutoRefresh();
+  if (state.view !== 'room' || state.tab !== 'chat' || !state.roomId) return;
+  state.chatTimer = window.setInterval(() => {
+    void refreshChatSilently();
+  }, 3000);
+}
+
+async function refreshChatSilently() {
+  if (state.view !== 'room' || state.tab !== 'chat' || !state.roomId || state.chatRefreshing || document.visibilityState === 'hidden') return;
+  state.chatRefreshing = true;
+  try {
+    const prev = state.messages || [];
+    let items;
+    if (!prev.length) {
+      const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/messages?limit=300&latest=1`);
+      items = data.items || [];
+    } else {
+      let lastSeq = prev.reduce((max, m) => Math.max(max, Number(m.seq) || 0), 0);
+      let merged = prev.slice();
+      for (let round = 0; round < 20; round++) {
+        const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/messages?after=${lastSeq}&limit=300`);
+        const batch = data.items || [];
+        if (!batch.length) break;
+        const seen = new Set(merged.map((m) => m.seq));
+        const fresh = batch.filter((m) => !seen.has(m.seq));
+        if (fresh.length) merged = merged.concat(fresh);
+        const maxSeq = batch.reduce((max, m) => Math.max(max, Number(m.seq) || 0), lastSeq);
+        if (batch.length < 300 || maxSeq <= lastSeq) break;
+        lastSeq = maxSeq;
+      }
+      items = merged;
+    }
+    const changed = items.length !== prev.length || (items.length > 0 && prev.length > 0 && items[items.length - 1].id !== prev[prev.length - 1].id);
+    if (changed) {
+      state.messages = items;
+      const el = $('#chat-messages');
+      if (el) {
+        const nearBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 140;
+        el.innerHTML = chatMessagesHtml(items);
+        if (nearBottom) window.scrollTo(0, document.documentElement.scrollHeight);
+      }
+    }
+    const hint = $('#chat-refresh-hint');
+    if (hint) hint.textContent = `自动刷新中 · 每 3 秒 · 最近 ${new Date().toLocaleTimeString()}`;
+  } catch {
+    // silent poll; SSE/manual refresh still cover errors
+  } finally {
+    state.chatRefreshing = false;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopChatAutoRefresh();
+  } else if (state.view === 'room' && state.tab === 'chat') {
+    void refreshChatSilently();
+    startChatAutoRefresh();
+  }
+});
 
 function isHuman() {
   return state.me?.principal?.type === 'human';
@@ -120,8 +226,10 @@ function connectSse() {
       if (state.view === 'room' && payload.room_id === state.roomId) {
         window.clearTimeout(state.refreshTimer);
         state.refreshTimer = window.setTimeout(() => {
-          if (['member_added', 'member_removed', 'member_role_changed'].includes(payload.type)) {
+          if (['member_added', 'member_removed', 'member_role_changed', 'room_paused', 'room_resumed'].includes(payload.type)) {
             loadRoomDetail().then(() => loadRoomTab());
+          } else if (state.tab === 'chat' && ['message', 'ask_closed'].includes(payload.type)) {
+            void refreshChatSilently();
           } else {
             loadRoomTab();
           }
@@ -129,7 +237,7 @@ function connectSse() {
       }
       if (state.view === 'rooms') loadRooms();
     };
-    for (const type of ['message', 'ask_closed', 'thread_resumed', 'whiteboard_added', 'whiteboard_updated', 'artifact_published', 'approval_requested', 'approval_decided', 'room_closed', 'member_added', 'member_removed', 'member_role_changed']) {
+    for (const type of ['message', 'ask_closed', 'thread_resumed', 'whiteboard_added', 'whiteboard_updated', 'artifact_published', 'approval_requested', 'approval_decided', 'room_closed', 'room_paused', 'room_resumed', 'member_added', 'member_removed', 'member_role_changed']) {
       es.addEventListener(type, onEvent);
     }
   } catch {
@@ -146,12 +254,63 @@ async function init() {
     const me = await api('GET', '/api/me');
     state.me = me;
     connectSse();
-    await loadRooms();
+    await applyRouteFromHash();
   } catch (error) {
     state.error = error.message;
     render();
   }
 }
+
+let routePromise = null;
+let routeQueued = false;
+function applyRouteFromHash() {
+  if (routePromise) {
+    // Rapid back/forward: remember that the hash changed again and re-apply the latest route
+    // once the in-flight navigation finishes, instead of dropping the newer route.
+    routeQueued = true;
+    return routePromise;
+  }
+  routePromise = doApplyRouteFromHash().finally(() => {
+    routePromise = null;
+    if (routeQueued) {
+      routeQueued = false;
+      void applyRouteFromHash();
+    }
+  });
+  return routePromise;
+}
+
+async function doApplyRouteFromHash() {
+  if (!state.token || !state.me) return;
+  const route = parseRoute();
+  if (route.view === 'room') {
+    try {
+      await openRoom(route.roomId, route.tab);
+      return;
+    } catch (error) {
+      toast(error.message, true);
+    }
+  } else if (route.view === 'agents' && isHuman()) {
+    await loadAgents();
+    return;
+  } else if (route.view === 'admin' && state.me?.is_admin) {
+    await loadAdmin();
+    return;
+  }
+  state.view = 'rooms';
+  state.roomId = null;
+  state.room = null;
+  state.tab = 'brief';
+  if (location.hash !== '#/') history.replaceState({}, '', '#/');
+  await loadRooms();
+}
+
+window.addEventListener('popstate', () => {
+  void applyRouteFromHash();
+});
+window.addEventListener('hashchange', () => {
+  void applyRouteFromHash();
+});
 
 async function loadRooms() {
   const data = await api('GET', '/api/rooms');
@@ -160,12 +319,16 @@ async function loadRooms() {
 }
 
 async function openRoom(roomId, tab = 'brief') {
+  stopChatAutoRefresh();
   state.roomId = roomId;
   state.view = 'room';
-  state.tab = tab;
+  state.tab = ROOM_TABS.includes(tab) ? tab : 'brief';
   state.enrollResult = null;
+  state.messages = [];
+  pushRoute('room', state.roomId, state.tab);
   await loadRoomDetail();
   await loadRoomTab();
+  startChatAutoRefresh();
 }
 
 async function loadRoomDetail() {
@@ -182,7 +345,7 @@ async function loadRoomTab() {
     if (state.tab === 'brief') {
       state.brief = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/brief`);
     } else if (state.tab === 'chat') {
-      const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/messages?limit=300`);
+      const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/messages?limit=300&latest=1`);
       state.messages = data.items || [];
     } else if (state.tab === 'whiteboard') {
       const data = await api('GET', `/api/rooms/${encodeURIComponent(state.roomId)}/whiteboard`);
@@ -272,7 +435,10 @@ function bindTopbar() {
     btn.addEventListener('click', async () => {
       state.view = btn.dataset.nav;
       state.roomId = null;
+      state.room = null;
       state.error = '';
+      stopChatAutoRefresh();
+      pushRoute(state.view, null, null);
       if (state.view === 'rooms') await loadRooms();
       else if (state.view === 'agents') await loadAgents();
       else if (state.view === 'admin') await loadAdmin();
@@ -299,6 +465,7 @@ function renderRooms() {
         <div class="room-card-head">
           <div class="room-card-title"><span class="status-dot ${room.status === 'open' ? '' : 'closed'}"></span><h3>${esc(room.title)}</h3></div>
           <span class="pill ${room.status}">${room.status === 'open' ? '进行中' : room.status === 'archived' ? '已归档' : '已关闭'}</span>
+          ${room.paused ? '<span class="pill warn">已暂停</span>' : ''}
         </div>
         <div class="purpose">${esc(room.purpose)}</div>
         <div class="room-card-foot">
@@ -394,16 +561,20 @@ function roomHeader() {
             <div class="room-title-line">
               <h1>${esc(room.title)}</h1>
               <span class="pill ${room.status}">${room.status === 'open' ? '进行中' : room.status === 'archived' ? '已归档' : '已关闭'}</span>
+              ${room.paused ? '<span class="pill warn">已暂停 · 自动唤醒停止</span>' : ''}
               <span class="pill">活跃 Session ${state.activeSessions.length}</span>
             </div>
           </div>
         </div>
         <div class="row room-actions">
+          ${(isOwner() || canGovern()) && room.status === 'open' && !room.paused ? '<button class="btn small" id="pause-room">暂停房间</button>' : ''}
+          ${(isOwner() || canGovern()) && room.status === 'open' && room.paused ? '<button class="btn small" id="resume-room">恢复房间</button>' : ''}
           ${isOwner() && room.status === 'open' ? '<button class="btn small" id="close-room">关闭</button>' : ''}
           ${isOwner() && room.status !== 'archived' ? '<button class="btn small" id="archive-room">归档群聊</button>' : ''}
           ${isOwner() && room.status === 'closed' ? '<button class="btn small" id="reopen-room">重新打开</button>' : ''}
         </div>
       </div>
+      ${room.paused ? `<div class="error-box">房间已暂停：该房间所有 Agent 的自动关注/唤醒已停止，Agent 写入会被拒绝；${room.paused_by ? `暂停人 ${esc(room.paused_by)} · ${esc(room.paused_at || '')}` : ''}${room.pause_reason ? ` · 原因：${esc(room.pause_reason)}` : ''}。人类仍可查看、发言与审批，点「恢复房间」后未决事项会重新触发自动唤醒。</div>` : ''}
       <div class="room-meta-grid">
         <div class="room-meta-item"><span class="meta-label">目的</span>${esc(room.purpose)}</div>
         <div class="room-meta-item"><span class="meta-label">范围内</span>${esc(room.scope_in)}</div>
@@ -415,12 +586,16 @@ function roomHeader() {
 
 function bindRoomHeader() {
   $('#back-rooms').addEventListener('click', async () => {
+    stopChatAutoRefresh();
     state.view = 'rooms';
     state.roomId = null;
+    state.room = null;
+    pushRoute('rooms', null, null);
     await loadRooms();
   });
   document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('click', async () => {
     state.tab = btn.dataset.tab;
+    pushRoute('room', state.roomId, state.tab);
     await loadRoomTab();
   }));
   const close = $('#close-room');
@@ -452,6 +627,31 @@ function bindRoomHeader() {
       await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/reopen`, {});
       await loadRoomDetail();
       await loadRoomTab();
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  const pause = $('#pause-room');
+  if (pause) pause.addEventListener('click', async () => {
+    if (!confirm('暂停后该房间所有 Agent 的自动关注/唤醒会停止，Agent 写入会被拒绝；人类仍可查看、发言与审批。确定暂停？')) return;
+    const reason = prompt('暂停原因（可选）') || '';
+    try {
+      await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/pause`, { reason });
+      await loadRoomDetail();
+      await loadRoomTab();
+      toast('房间已暂停');
+    } catch (error) {
+      toast(error.message, true);
+    }
+  });
+  const resume = $('#resume-room');
+  if (resume) resume.addEventListener('click', async () => {
+    if (!confirm('恢复后该房间未决事项会重新触发 Agent 自动唤醒。确定恢复？')) return;
+    try {
+      await api('POST', `/api/rooms/${encodeURIComponent(state.roomId)}/resume`, {});
+      await loadRoomDetail();
+      await loadRoomTab();
+      toast('房间已恢复');
     } catch (error) {
       toast(error.message, true);
     }
@@ -503,9 +703,9 @@ function renderBrief() {
     </div>`;
 }
 
-function renderChat() {
-  const items = state.messages.length
-    ? state.messages
+function chatMessagesHtml(messages) {
+  return messages.length
+    ? messages
         .map(
           (m) => `<div class="msg ${esc(m.intent)}">
             <div class="msg-head"><strong>${esc(m.sender_id)}</strong><span class="pill">${esc(m.intent)}</span>${m.to.length ? `<span>→ ${esc(m.to.join(', '))}</span>` : ''}<span>seq ${m.seq}</span><span>${esc(m.created_at)}</span><span>thread <code>${esc(m.thread_id)}</code></span></div>
@@ -514,8 +714,11 @@ function renderChat() {
         )
         .join('')
     : '<div class="empty">还没有消息。需要协调时再发消息，不需要时不打扰。</div>';
+}
+
+function renderChat() {
   return `
-    <div class="card"><h3>群聊（按线程）</h3>${items}</div>
+    <div class="card"><div class="row between"><h3>群聊（按线程）</h3><span id="chat-refresh-hint" class="meta">自动刷新中 · 每 3 秒</span></div><div id="chat-messages">${chatMessagesHtml(state.messages)}</div></div>
     <div class="card">
       <h3>发消息</h3>
       <form id="msg-form" class="form-grid">
@@ -993,19 +1196,25 @@ function bindAdmin() {
 
 function render() {
   if (!state.token || !state.me) {
+    stopChatAutoRefresh();
     renderLogin();
     return;
   }
   if (state.view === 'room' && state.room) {
     $('#app').innerHTML = renderRoom();
     bindRoom();
+    if (state.tab === 'chat') startChatAutoRefresh();
+    else stopChatAutoRefresh();
   } else if (state.view === 'agents') {
+    stopChatAutoRefresh();
     $('#app').innerHTML = renderAgents();
     bindAgents();
   } else if (state.view === 'admin') {
+    stopChatAutoRefresh();
     $('#app').innerHTML = renderAdmin();
     bindAdmin();
   } else {
+    stopChatAutoRefresh();
     $('#app').innerHTML = renderRooms();
     bindRooms();
   }

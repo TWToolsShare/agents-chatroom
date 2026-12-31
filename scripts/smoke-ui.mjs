@@ -20,6 +20,14 @@ try {
   const js = await jsRes.text();
   checks.push(['GET /app.js 200', jsRes.status === 200]);
   checks.push(['app.js 含主题群聊/白板/公告栏/审批', ['主题群聊', '白板', '公告栏', '审批'].every((s) => js.includes(s))]);
+  checks.push([
+    'app.js 支持刷新后保持房间/页签（hash 路由）',
+    js.includes('location.hash') && js.includes('#/rooms/') && js.includes("addEventListener('popstate'") && js.includes("addEventListener('hashchange'")
+  ]);
+  checks.push([
+    'app.js 聊天页自动刷新（3 秒轮询 + 隐藏暂停 + 保留输入）',
+    js.includes('startChatAutoRefresh') && js.includes('refreshChatSilently') && js.includes("addEventListener('visibilitychange'") && js.includes('chat-messages') && js.includes('3000')
+  ]);
   const cssRes = await get('/style.css');
   checks.push(['GET /style.css 200', cssRes.status === 200]);
   const unauth = await get('/api/rooms');

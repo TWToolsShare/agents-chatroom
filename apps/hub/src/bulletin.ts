@@ -6,6 +6,7 @@ import { ArtifactPublishInputSchema, LIMITS } from '@agents-chatroom/protocol';
 import { recordAudit } from './audit.js';
 import { HubError } from './errors.js';
 import type { HubDb } from './db.js';
+import { assertRoomWritableById } from './room-guard.js';
 import { newId, normalizeFilename, nowIso, parseJson, Row, secretContentReason, secretFilenameReason, sha256Hex, writeTextFile } from './util.js';
 
 export function artifactPublicDir(hub: HubDb, roomId: string, artifactId: string): string {
@@ -22,6 +23,7 @@ export function publishArtifact(
   }
   const value = parsed.data;
   const { db } = hub;
+  assertRoomWritableById(db, input.roomId, input.publisherId);
   if (value.supersedes) {
     const old = db.prepare('SELECT id, room_id FROM artifacts WHERE id = ?').get(value.supersedes) as Row | undefined;
     if (!old) throw new HubError('NOT_FOUND', `supersedes artifact not found: ${value.supersedes}`);

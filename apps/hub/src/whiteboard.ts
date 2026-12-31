@@ -6,6 +6,7 @@ import { recordAudit } from './audit.js';
 import { getAgent, getUserByUsername } from './auth.js';
 import { HubError } from './errors.js';
 import type { HubDb } from './db.js';
+import { assertRoomWritableById } from './room-guard.js';
 import { newId, nowIso, parseJson, Row, secretContentReason, writeTextFile } from './util.js';
 
 export interface WhiteboardFilter {
@@ -75,6 +76,7 @@ export function addWhiteboardItem(
   const parsed = WhiteboardAddInputSchema.safeParse(input.raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid whiteboard item', parsed.error.flatten());
   const value = parsed.data;
+  assertRoomWritableById(hub.db, input.roomId, input.authorId);
   const secret = secretContentReason(value.text);
   if (secret) {
     recordAudit(hub.db, { room_id: input.roomId, actor_id: input.authorId, action: 'whiteboard_blocked', target: null, detail: { code: 'SECRET_BLOCKED', reason: secret } });
@@ -125,6 +127,7 @@ export function updateWhiteboardItem(
 ): WhiteboardItem {
   const item = getWhiteboardItem(hub.db, input.itemId);
   if (!item) throw new HubError('NOT_FOUND', `whiteboard item not found: ${input.itemId}`);
+  assertRoomWritableById(hub.db, item.room_id, input.actorId);
   const parsed = WhiteboardUpdateInputSchema.safeParse(input.raw);
   if (!parsed.success) throw new HubError('VALIDATION_ERROR', 'invalid whiteboard update', parsed.error.flatten());
   const value = parsed.data;

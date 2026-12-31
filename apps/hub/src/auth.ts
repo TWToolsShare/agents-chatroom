@@ -7,6 +7,8 @@ export interface AuthContext {
   user?: User;
   agent?: Agent;
   isAdmin: boolean;
+  scope?: 'auto_turn';
+  scopeRoomId?: string;
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/;
@@ -108,20 +110,42 @@ export function authenticate(db: DatabaseSync, token: string | null | undefined)
   const agentRow = db
     .prepare('SELECT * FROM agents WHERE token_hash = ? AND revoked_at IS NULL')
     .get(tokenHash) as Row | undefined;
-  if (!agentRow) return null;
-  const ownerRow = db.prepare('SELECT * FROM users WHERE id = ? AND disabled_at IS NULL').get(agentRow.owner_id) as Row | undefined;
-  if (!ownerRow) return null;
-  const agent = mapAgent(agentRow);
+  if (agentRow) {
+    const ownerRow = db.prepare('SELECT * FROM users WHERE id = ? AND disabled_at IS NULL').get(agentRow.owner_id) as Row | undefined;
+    if (!ownerRow) return null;
+    const agent = mapAgent(agentRow);
+    return {
+      principal: {
+        type: 'agent',
+        id: agent.id,
+        display_name: agent.display_name,
+        owner_id: agent.owner_id,
+        tool: agent.tool
+      },
+      agent,
+      isAdmin: false
+    };
+  }
+  const turnRow = db.prepare('SELECT * FROM auto_turn_tokens WHERE token_hash = ?').get(tokenHash) as Row | undefined;
+  if (!turnRow) return null;
+  if (turnRow.revoked_at || String(turnRow.expires_at) <= nowIso()) return null;
+  const turnAgentRow = db.prepare('SELECT * FROM agents WHERE id = ? AND revoked_at IS NULL').get(String(turnRow.agent_id)) as Row | undefined;
+  if (!turnAgentRow) return null;
+  const turnOwnerRow = db.prepare('SELECT * FROM users WHERE id = ? AND disabled_at IS NULL').get(turnAgentRow.owner_id) as Row | undefined;
+  if (!turnOwnerRow) return null;
+  const turnAgent = mapAgent(turnAgentRow);
   return {
     principal: {
       type: 'agent',
-      id: agent.id,
-      display_name: agent.display_name,
-      owner_id: agent.owner_id,
-      tool: agent.tool
+      id: turnAgent.id,
+      display_name: turnAgent.display_name,
+      owner_id: turnAgent.owner_id,
+      tool: turnAgent.tool
     },
-    agent,
-    isAdmin: false
+    agent: turnAgent,
+    isAdmin: false,
+    scope: 'auto_turn',
+    scopeRoomId: String(turnRow.room_id)
   };
 }
 

@@ -320,6 +320,21 @@ function migrate(db: DatabaseSync): void {
   ensureColumn(db, 'whiteboard_revisions', 'session_id', 'TEXT');
   ensureColumn(db, 'approvals', 'session_id', 'TEXT');
   ensureColumn(db, 'audit_log', 'session_id', 'TEXT');
+  ensureColumn(db, 'rooms', 'paused_at', 'TEXT');
+  ensureColumn(db, 'rooms', 'paused_by', 'TEXT');
+  ensureColumn(db, 'rooms', 'pause_reason', 'TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS auto_turn_tokens (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      room_id TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_auto_turn_tokens_hash ON auto_turn_tokens(token_hash);
+  `);
 }
 
 export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
