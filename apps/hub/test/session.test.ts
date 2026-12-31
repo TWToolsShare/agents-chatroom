@@ -124,6 +124,44 @@ describe('Session model', () => {
     expect(humanWrite.data.error.code).toBe('ROOM_ARCHIVED');
   });
 
+  it('keeps one active session per room when one agent works in several rooms; takeover only affects its own room', async () => {
+    const c = await setup();
+    const roomB = (await c.req('POST', '/api/rooms', c.aliceToken, { id: 'room-b2', title: 'B2 群', purpose: '测试 B2', scope_in: 'B', scope_out: 'A' })).data.room.id as string;
+    await c.req('POST', `/api/rooms/${roomB}/members`, c.aliceToken, { principal_id: 'alice.codex' });
+    const sA = (await c.req('POST', '/api/sessions', c.aliceAgentToken, { room: c.roomId, label: 'A-1' })).data.session;
+    const sB = (await c.req('POST', '/api/sessions', c.aliceAgentToken, { room: roomB, label: 'B-1' })).data.session;
+    expect(sA.status).toBe('active');
+    expect(sB.status).toBe('active');
+    const both = (await c.req('GET', '/api/sessions', c.aliceAgentToken)).data.sessions.filter((s: any) => s.status === 'active');
+    expect(both.map((s: any) => s.room_id).sort()).toEqual([roomB, c.roomId].sort());
+    // cursors are independent per room
+    const inboxA = await c.req('GET', `/api/rooms/${c.roomId}/inbox`, c.aliceAgentToken, undefined, { 'x-agentchat-session': sA.id });
+    expect(inboxA.status).toBe(200);
+    await c.req('POST', `/api/rooms/${c.roomId}/inbox/ack`, c.aliceAgentToken, { up_to: inboxA.data.latest_seq }, { 'x-agentchat-session': sA.id });
+    const inboxB = await c.req('GET', `/api/rooms/${roomB}/inbox`, c.aliceAgentToken, undefined, { 'x-agentchat-session': sB.id });
+    expect(inboxB.status).toBe(200);
+    expect(inboxB.data.cursor).toBe(0);
+    // a new session in room A supersedes only room A's session
+    const sA2 = (await c.req('POST', '/api/sessions', c.aliceAgentToken, { room: c.roomId, label: 'A-2' })).data.session;
+    const sessions = (await c.req('GET', '/api/sessions', c.aliceAgentToken)).data.sessions;
+    const rowA = sessions.find((s: any) => s.id === sA.id);
+    const rowB = sessions.find((s: any) => s.id === sB.id);
+    expect(rowA.status).toBe('superseded');
+    expect(rowA.superseded_by).toBe(sA2.id);
+    expect(rowB.status).toBe('active');
+    // old session A is rejected for room A but room B's session keeps working
+    const oldOnA = await c.req('GET', `/api/rooms/${c.roomId}/brief`, c.aliceAgentToken, undefined, { 'x-agentchat-session': sA.id });
+    expect(oldOnA.status).toBe(409);
+    expect(oldOnA.data.error.code).toBe('SESSION_SUPERSEDED');
+    expect((await c.req('GET', `/api/rooms/${roomB}/brief`, c.aliceAgentToken, undefined, { 'x-agentchat-session': sB.id })).status).toBe(200);
+    expect((await c.req('POST', `/api/rooms/${roomB}/messages`, c.aliceAgentToken, { intent: 'fyi', body: 'still works in B' }, { 'x-agentchat-session': sB.id })).status).toBe(201);
+    // rooms_list with no session returns both rooms; with room A's session only room A
+    const allRooms = await c.req('GET', '/api/rooms', c.aliceAgentToken);
+    expect(allRooms.data.rooms.map((r: any) => r.id).sort()).toEqual([roomB, c.roomId].sort());
+    const onlyA = await c.req('GET', '/api/rooms', c.aliceAgentToken, undefined, { 'x-agentchat-session': sA2.id });
+    expect(onlyA.data.rooms.map((r: any) => r.id)).toEqual([c.roomId]);
+  });
+
   it('allows admin to create users and overwrite passwords, revoking old sessions', async () => {
     const c = await setup();
     const created = await c.req('POST', '/api/admin/users', c.adminToken, { username: 'dave', display_name: 'Dave', password: 'old-password-1' });

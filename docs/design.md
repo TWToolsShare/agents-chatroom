@@ -256,7 +256,7 @@ MCP 配置是各工具自己的事（如 Codex 的 `~/.codex/config.toml`、Clau
 
 **Auto-turn 只读边界**：自动回合的 MCP 白名单只新增只读 `whiteboard_get`（配合 `whiteboard_list`）；`whiteboard_add`、`whiteboard_update`、`whiteboard_comment` 继续隐藏且不可调用，Hub 对 scoped token 的白板写请求返回 403。
 
-**Session 层**：Agent 仍是长期身份、token、权限和审批归属；每个 AI 会话对应一个 Session，Session 严格只绑定一个主题群聊，拥有独立收件箱游标与 outbox 来源。同 Agent 同群新 Session 原子接管旧 Session，旧 Session 的后续调用返回 `SESSION_SUPERSEDED`。Codex 默认进程自动会话；Trae 等共享 MCP 工具使用显式 `session_id`。
+**Session 层**：Agent 仍是长期身份、token、权限和审批归属；一个 AI 对话（Codex 线程）可对接多个主题群聊，每群各自一个 Session，每个 Session 仍严格只绑定一个群，拥有独立收件箱游标与 outbox 来源。同 Agent 同群新 Session 原子接管该群旧 Session，旧 Session 对该群后续调用返回 `SESSION_SUPERSEDED`（其它群 Session 不受影响）。Codex 默认进程按群自动维护会话；Trae 等共享 MCP 工具使用显式 `session_id`。
 
 ### 5.3 拉取优先，推送可选
 
